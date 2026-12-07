@@ -285,8 +285,7 @@ fn build_container_info(
     let process = first_pid.map(read_process_info);
     let namespaces = first_pid.map(read_namespaces).unwrap_or_default();
     let namespace_risk = namespace_risk(&namespaces, host_namespaces);
-    let capabilities = first_pid.map(read_capabilities).unwrap_or_default();
-    let security = first_pid.map(read_security_profile).unwrap_or_default();
+    let (capabilities, security) = read_group_privileges(&pids);
     let mounts = first_pid.map(read_mount_risk).unwrap_or_default();
     let runtime_config = inspect_runtime_config(runtime.as_deref(), &id);
 
@@ -312,21 +311,18 @@ fn build_container_info(
     }
 
     if matches!(security.seccomp_mode, Some(0)) {
-        assessment.add(
-            RiskLevel::High,
-            "representative process has seccomp disabled",
-        );
+        assessment.add(RiskLevel::High, "a container process has seccomp disabled");
     } else if security.seccomp_mode.is_none() {
         assessment.add(
             RiskLevel::Medium,
-            "seccomp mode could not be read for representative process",
+            "seccomp mode could not be read for any container process",
         );
     }
 
     if matches!(security.no_new_privs, Some(false)) {
         assessment.add(
             RiskLevel::Medium,
-            "no_new_privs is not set on representative process",
+            "no_new_privs is not set on a container process",
         );
     }
 
@@ -523,25 +519,51 @@ fn read_namespace_link(pid: u32, namespace: &str) -> Option<String> {
         .map(|target| target.to_string_lossy().to_string())
 }
 
-fn read_capabilities(pid: u32) -> CapabilityInfo {
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-    let effective_hex = status.lines().find_map(|line| {
-        line.strip_prefix("CapEff:")
-            .map(|value| value.trim().to_string())
-    });
+fn read_group_privileges(pids: &[u32]) -> (CapabilityInfo, SecurityProfile) {
+    // A PID that exited mid-scan has no status to read, so it is skipped.
+    let statuses: Vec<String> = pids
+        .iter()
+        .filter_map(|pid| fs::read_to_string(format!("/proc/{pid}/status")).ok())
+        .collect();
+    reduce_privileges(&statuses)
+}
 
-    let effective = effective_hex
-        .as_deref()
-        .and_then(|value| u64::from_str_radix(value, 16).ok())
-        .unwrap_or(0);
+// Combines every process in the group so that the most privileged one decides each field.
+fn reduce_privileges(statuses: &[String]) -> (CapabilityInfo, SecurityProfile) {
+    let mut effective: Option<u64> = None;
+    let mut security = SecurityProfile::default();
 
-    CapabilityInfo {
-        effective_hex,
-        has_cap_sys_admin: has_cap(effective, 21),
-        has_cap_sys_module: has_cap(effective, 16),
-        has_cap_sys_ptrace: has_cap(effective, 19),
-        has_cap_net_admin: has_cap(effective, 12),
+    for status in statuses {
+        if let Some(mask) = read_status_string(status, "CapEff:")
+            .and_then(|value| u64::from_str_radix(&value, 16).ok())
+        {
+            effective = Some(effective.unwrap_or(0) | mask);
+        }
+
+        let seccomp_mode =
+            read_status_u32(status, "Seccomp:").and_then(|value| u8::try_from(value).ok());
+        security.seccomp_mode = match (security.seccomp_mode, seccomp_mode) {
+            (Some(0), _) | (_, Some(0)) => Some(0),
+            (current, next) => current.or(next),
+        };
+
+        let no_new_privs = read_status_u32(status, "NoNewPrivs:").map(|value| value != 0);
+        security.no_new_privs = match (security.no_new_privs, no_new_privs) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (current, next) => current.or(next),
+        };
     }
+
+    let mask = effective.unwrap_or(0);
+    let capabilities = CapabilityInfo {
+        effective_hex: effective.map(|mask| format!("{mask:016x}")),
+        has_cap_sys_admin: has_cap(mask, 21),
+        has_cap_sys_module: has_cap(mask, 16),
+        has_cap_sys_ptrace: has_cap(mask, 19),
+        has_cap_net_admin: has_cap(mask, 12),
+    };
+
+    (capabilities, security)
 }
 
 fn read_process_info(pid: u32) -> ProcessInfo {
@@ -554,16 +576,6 @@ fn read_process_info(pid: u32) -> ProcessInfo {
         gid: read_status_first_u32(&status, "Gid:"),
         name: read_status_string(&status, "Name:"),
         command_line: read_cmdline(pid),
-    }
-}
-
-fn read_security_profile(pid: u32) -> SecurityProfile {
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-
-    SecurityProfile {
-        seccomp_mode: read_status_u32(&status, "Seccomp:")
-            .and_then(|value| u8::try_from(value).ok()),
-        no_new_privs: read_status_u32(&status, "NoNewPrivs:").map(|value| value != 0),
     }
 }
 
@@ -871,6 +883,34 @@ mod tests {
         assert_eq!(read_status_first_u32(status, "Gid:"), Some(1001));
         assert_eq!(read_status_u32(status, "Seccomp:"), Some(2));
         assert_eq!(read_status_u32(status, "NoNewPrivs:"), Some(1));
+    }
+
+    #[test]
+    fn flags_privileged_non_representative_pid() {
+        let representative = "Name:\tapp\nCapEff:\t0000000000000000\nSeccomp:\t2\nNoNewPrivs:\t1\n";
+        let sibling = "Name:\tshell\nCapEff:\t0000000000200000\nSeccomp:\t0\nNoNewPrivs:\t0\n";
+
+        let (capabilities, security) =
+            reduce_privileges(&[representative.to_string(), sibling.to_string()]);
+
+        assert!(capabilities.has_cap_sys_admin);
+        assert_eq!(
+            capabilities.effective_hex,
+            Some("0000000000200000".to_string())
+        );
+        assert_eq!(security.seccomp_mode, Some(0));
+        assert_eq!(security.no_new_privs, Some(false));
+    }
+
+    #[test]
+    fn keeps_confined_group_unflagged() {
+        let status = "CapEff:\t00000000a80425fb\nSeccomp:\t2\nNoNewPrivs:\t1\n";
+
+        let (capabilities, security) = reduce_privileges(&[status.to_string(), String::new()]);
+
+        assert!(!capabilities.has_cap_sys_admin);
+        assert_eq!(security.seccomp_mode, Some(2));
+        assert_eq!(security.no_new_privs, Some(true));
     }
 
     #[test]
