@@ -20,6 +20,7 @@ typedef __u32 __wsum;
 enum bpf_map_type {
     BPF_MAP_TYPE_HASH = 1,
     BPF_MAP_TYPE_PERCPU_ARRAY = 6,
+    BPF_MAP_TYPE_LRU_HASH = 9,
     BPF_MAP_TYPE_RINGBUF = 27,
 };
 
@@ -31,6 +32,12 @@ struct trace_event_raw_sys_enter {
     __u64 unused;
     long id;
     unsigned long args[6];
+};
+
+struct trace_event_raw_sys_exit {
+    __u64 unused;
+    long id;
+    long ret;
 };
 
 struct trace_event_raw_sched_process_exec {
