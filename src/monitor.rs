@@ -39,6 +39,7 @@ pub struct MonitorRun {
     pub simulated: bool,
     pub events_seen: u64,
     pub events_emitted: u64,
+    pub events_dropped: u64,
     pub events: Vec<RuntimeEvent>,
     pub findings: Vec<SequenceFinding>,
 }
@@ -130,6 +131,7 @@ pub fn run(options: MonitorOptions) -> Result<MonitorRun, String> {
             simulated: false,
             events_seen: 0,
             events_emitted: 0,
+            events_dropped: 0,
             events: Vec::new(),
             findings: Vec::new(),
         });
@@ -140,7 +142,7 @@ pub fn run(options: MonitorOptions) -> Result<MonitorRun, String> {
 
 #[cfg(target_os = "linux")]
 fn run_loader(options: &MonitorOptions) -> Result<MonitorRun, String> {
-    use aya::maps::RingBuf;
+    use aya::maps::{PerCpuArray, RingBuf};
     use aya::{include_bytes_aligned, Ebpf};
 
     let mut bpf = Ebpf::load(include_bytes_aligned!(concat!(
@@ -279,6 +281,11 @@ fn run_loader(options: &MonitorOptions) -> Result<MonitorRun, String> {
         "sched_process_exit",
         &mut skipped_probes,
     );
+    let dropped_counter: PerCpuArray<_, u64> = PerCpuArray::try_from(
+        bpf.take_map("events_dropped")
+            .ok_or_else(|| "events_dropped map not found".to_string())?,
+    )
+    .map_err(|err| format!("failed to open events_dropped map: {err}"))?;
     let mut ring = RingBuf::try_from(
         bpf.map_mut("events")
             .ok_or_else(|| "events ring buffer map not found".to_string())?,
@@ -294,6 +301,7 @@ fn run_loader(options: &MonitorOptions) -> Result<MonitorRun, String> {
     let mut events = Vec::new();
     let mut events_seen = 0_u64;
     let mut events_emitted = 0_u64;
+    let mut events_dropped = 0_u64;
 
     loop {
         while let Some(item) = ring.next() {
@@ -333,6 +341,17 @@ fn run_loader(options: &MonitorOptions) -> Result<MonitorRun, String> {
             }
         }
 
+        if let Ok(per_cpu) = dropped_counter.get(&0, 0) {
+            let total = sum_per_cpu(&per_cpu);
+            if total > events_dropped {
+                eprintln!(
+                    "cornela: warning: {} events dropped (ring buffer full), {total} total",
+                    total - events_dropped
+                );
+                events_dropped = total;
+            }
+        }
+
         if reached_max_events(events_seen, options.max_events) || deadline_reached(deadline) {
             break;
         }
@@ -356,6 +375,7 @@ fn run_loader(options: &MonitorOptions) -> Result<MonitorRun, String> {
         simulated: false,
         events_seen,
         events_emitted,
+        events_dropped,
         events,
         findings,
     })
@@ -413,6 +433,7 @@ fn simulate_run(options: &MonitorOptions) -> MonitorRun {
         simulated: true,
         events_seen,
         events_emitted,
+        events_dropped: 0,
         events: collected_events,
         findings,
     }
@@ -644,6 +665,13 @@ impl RawBpfEvent {
 }
 
 #[allow(dead_code)]
+fn sum_per_cpu(values: &[u64]) -> u64 {
+    values
+        .iter()
+        .fold(0_u64, |total, value| total.saturating_add(*value))
+}
+
+#[allow(dead_code)]
 fn parse_raw_event(bytes: &[u8]) -> Option<RawBpfEvent> {
     if bytes.len() < std::mem::size_of::<RawBpfEvent>() {
         return None;
@@ -711,6 +739,13 @@ mod tests {
         assert_eq!(event.event_type, EventType::AfAlgSocket);
         assert_eq!(event.comm, "python");
         assert_eq!(event.syscall.as_deref(), Some("socket"));
+    }
+
+    #[test]
+    fn sums_dropped_events_across_cpus() {
+        assert_eq!(sum_per_cpu(&[]), 0);
+        assert_eq!(sum_per_cpu(&[3, 0, 7, 1]), 11);
+        assert_eq!(sum_per_cpu(&[u64::MAX, 1]), u64::MAX);
     }
 
     #[test]

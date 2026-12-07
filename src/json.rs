@@ -181,6 +181,13 @@ pub fn monitor_run_to_json(run: &MonitorRun) -> String {
         &run.events_emitted.to_string(),
         true,
     );
+    field(
+        &mut json,
+        1,
+        "events_dropped",
+        &run.events_dropped.to_string(),
+        true,
+    );
     field(&mut json, 1, "simulated", bool_json(run.simulated), true);
     field(
         &mut json,
@@ -969,5 +976,22 @@ mod tests {
         assert!(json.contains("\"max_events\": 10"));
         assert!(json.contains("\"sequence_tracking_ready\": true"));
         assert!(json.contains("tracepoint/syscalls/sys_enter_socket"));
+    }
+
+    #[test]
+    fn serializes_monitor_run_dropped_events() {
+        let run = MonitorRun {
+            status: crate::monitor::preflight(None, None),
+            simulated: false,
+            events_seen: 4,
+            events_emitted: 2,
+            events_dropped: 17,
+            events: Vec::new(),
+            findings: Vec::new(),
+        };
+
+        let json = monitor_run_to_json(&run);
+
+        assert!(json.contains("\"events_dropped\": 17"));
     }
 }

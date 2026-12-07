@@ -50,6 +50,14 @@ struct {
     __uint(max_entries, 1 << 24);
 } events SEC(".maps");
 
+// Per-CPU count of events lost because the ringbuf was full.
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u64);
+} events_dropped SEC(".maps");
+
 // Tracks tgids that have opened an AF_ALG socket. Used to gate high-frequency
 // probes (currently splice) so the ringbuf only carries events for processes
 // that are part of a Copy-Fail-shaped sequence. Cleared on process exit.
@@ -87,6 +95,12 @@ static __always_inline void submit_event(__u32 event_type, __u32 syscall_arg0)
 
     event = bpf_ringbuf_reserve(&events, sizeof(*event), 0);
     if (!event) {
+        __u32 key = 0;
+        __u64 *dropped = bpf_map_lookup_elem(&events_dropped, &key);
+
+        if (dropped) {
+            *dropped += 1;
+        }
         return;
     }
 
