@@ -326,6 +326,7 @@ pub fn print_monitor_run(run: &MonitorRun) {
     println!("simulation: {}", yes_no_text(run.simulated));
     println!("events seen: {}", run.events_seen);
     println!("events emitted: {}", run.events_emitted);
+    println!("events dropped: {}", run.events_dropped);
 
     if !run.events.is_empty() {
         println!();
