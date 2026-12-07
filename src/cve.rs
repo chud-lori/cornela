@@ -250,6 +250,10 @@ fn is_fixed_by_upstream_version(version: KernelVersion) -> bool {
         return true;
     }
 
+    if version.major == 6 && version.minor > 19 {
+        return true;
+    }
+
     if version.major == 6 && version.minor == 19 {
         return version.patch >= 12;
     }
@@ -327,6 +331,27 @@ mod tests {
             minor: 0,
             patch: 0,
             release_candidate: true,
+        }));
+    }
+
+    #[test]
+    fn assesses_versions_above_fixed_minor() {
+        for (major, minor, patch) in [(6, 20, 0), (6, 21, 3), (7, 0, 0), (7, 2, 1), (6, 19, 12)] {
+            assert!(
+                is_fixed_by_upstream_version(KernelVersion {
+                    major,
+                    minor,
+                    patch,
+                    release_candidate: false,
+                }),
+                "{major}.{minor}.{patch} should be fixed"
+            );
+        }
+        assert!(!is_fixed_by_upstream_version(KernelVersion {
+            major: 6,
+            minor: 19,
+            patch: 11,
+            release_candidate: false,
         }));
     }
 }
