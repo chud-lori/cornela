@@ -934,6 +934,9 @@ Sequence Findings:
   "reasons": [
     "CVE-2026-31431 can only be assessed on the Linux kernel host"
   ],
+  "findings": [
+    {"severity":"medium","message":"CVE-2026-31431 can only be assessed on the Linux kernel host","mitre_attack":"T1068","cis":"CIS Docker Benchmark v1.6.0 1.2.1"}
+  ],
   "recommendations": [
     "Run this profile on the Linux host or VM that actually runs the containers."
   ]
@@ -944,7 +947,10 @@ Sequence Findings:
         same shape: <code>tool</code>, <code>metadata</code> (schema version 1
         and a Unix timestamp), <code>risk</code>, <code>summary</code> counts,
         <code>host</code>, <code>containers</code>, <code>cve_profiles</code>,
-        <code>reasons</code>, and <code>recommendations</code>.
+        <code>reasons</code>, and <code>recommendations</code>. The host, each
+        container, and each CVE profile carry a <code>findings</code> array
+        that repeats their reasons with severity, <code>mitre_attack</code>,
+        and <code>cis</code>.
       </p>
     </div>
 
@@ -957,16 +963,16 @@ Sequence Findings:
         </div>
         <pre id="out-jsonl" tabindex="0">{"type":"af_alg_socket","severity":"low","pid":4242,"ppid":null,"uid":null,"gid":null,"comm":"python3","command_line":null,"container_id":"simulated-container","cgroup_path":"/docker/simulated-container","pid_namespace":null,"mount_namespace":null,"network_namespace":null,"syscall":"socket","detail":"family=AF_ALG","timestamp_ns":1000}
 {"type":"splice","severity":"medium","pid":4242,...,"syscall":"splice","detail":"splice called","timestamp_ns":2000}
-{"severity":"medium","pid":4242,"container_id":"simulated-container","first_timestamp_ns":1000,"last_timestamp_ns":2000,"event_types":["af_alg_socket","splice"],"reason":"process reached the Copy Fail syscall shape (AF_ALG and splice) within the correlation window; exploitation not confirmed"}
+{"severity":"medium","pid":4242,"container_id":"simulated-container","first_timestamp_ns":1000,"last_timestamp_ns":2000,"event_types":["af_alg_socket","splice"],"reason":"process reached the Copy Fail syscall shape (AF_ALG and splice) within the correlation window; exploitation not confirmed","mitre_attack":"T1068","cis":null}
 {"type":"privilege_transition","severity":"medium","pid":4242,...,"syscall":"setuid","detail":"target_uid=0","timestamp_ns":3000}
-{"severity":"critical","pid":4242,"container_id":"simulated-container","first_timestamp_ns":1000,"last_timestamp_ns":3000,"event_types":["af_alg_socket","splice","privilege_transition"],"reason":"process used AF_ALG and splice before a UID transition to root within the correlation window"}</pre>
+{"severity":"critical","pid":4242,"container_id":"simulated-container","first_timestamp_ns":1000,"last_timestamp_ns":3000,"event_types":["af_alg_socket","splice","privilege_transition"],"reason":"process used AF_ALG and splice before a UID transition to root within the correlation window","mitre_attack":"T1068","cis":null}</pre>
       </div>
       <p class="note">
         Lines two, four and five are abbreviated at the marked point so the
         block stays readable; each carries the same keys as line one. Two record
         shapes share the stream: an event line has <code>type</code> and
-        <code>comm</code>, a finding line has <code>event_types</code> and
-        <code>reason</code>. Both carry <code>severity</code>, <code>pid</code>,
+        <code>comm</code>, a finding line has <code>event_types</code>,
+        <code>reason</code>, <code>mitre_attack</code>, and <code>cis</code>. Both carry <code>severity</code>, <code>pid</code>,
         and <code>container_id</code>, so a consumer can branch on whether
         <code>type</code> is present.
       </p>
@@ -1065,6 +1071,9 @@ events emitted: 0</pre>
           <tr><td class="mono">capability_change</td><td class="wrap-cell"><code>capset</code> is called.</td><td class="wrap-cell">Always</td></tr>
           <tr><td class="mono">module_load</td><td class="wrap-cell"><code>init_module</code>, <code>finit_module</code>, or <code>delete_module</code> is called.</td><td class="wrap-cell">Always</td></tr>
           <tr><td class="mono">keyring_access</td><td class="wrap-cell"><code>keyctl</code>, <code>add_key</code>, or <code>request_key</code> is called.</td><td class="wrap-cell">Always</td></tr>
+          <tr><td class="mono">sensitive_proc_write</td><td class="wrap-cell"><code>openat</code> or <code>open</code> asks to write a host kernel control file or a runtime-masked procfs path. The detail names the path and whether the open succeeded.</td><td class="wrap-cell">Always</td></tr>
+          <tr><td class="mono">io_uring_setup</td><td class="wrap-cell"><code>io_uring_setup</code> is called and seccomp allowed it.</td><td class="wrap-cell">Always</td></tr>
+          <tr><td class="mono">short_splice</td><td class="wrap-cell"><code>splice()</code> moves less than one page, from a process that has not opened an <code>AF_ALG</code> socket.</td><td class="wrap-cell">Never; it only feeds the Dirty Pipe sequence</td></tr>
         </tbody>
       </table>
     </div>
@@ -1145,6 +1154,46 @@ events emitted: 0</pre>
             <td class="wrap-cell">A <code>keyring_access</code> event. Reported once per process.</td>
             <td class="wrap-cell mono" style="white-space:normal">process used Linux keyring syscalls</td>
           </tr>
+          <tr>
+            <td class="risk" data-risk="critical"><span class="risk-word">critical</span></td>
+            <td class="wrap-cell">A process in a container cgroup opened <code>core_pattern</code>, <code>modprobe</code>, or <code>sysrq-trigger</code> for writing.</td>
+            <td class="wrap-cell mono" style="white-space:normal">process inside a container opened host kernel control file &lt;path&gt; for writing</td>
+          </tr>
+          <tr>
+            <td class="risk" data-risk="high"><span class="risk-word">high</span></td>
+            <td class="wrap-cell">A process in a container cgroup opened a runtime-masked procfs path for writing.</td>
+            <td class="wrap-cell mono" style="white-space:normal">process inside a container opened masked path &lt;path&gt; for writing; on runc affected by CVE-2025-31133 this reaches a host kernel file</td>
+          </tr>
+          <tr>
+            <td class="risk" data-risk="high"><span class="risk-word">high</span></td>
+            <td class="wrap-cell">The same control file write from outside any container when host origin cannot be confirmed. A masked path in that case is medium.</td>
+            <td class="wrap-cell mono" style="white-space:normal">process outside any container opened host kernel control file &lt;path&gt; for writing; host origin not confirmed</td>
+          </tr>
+          <tr>
+            <td class="risk" data-risk="medium"><span class="risk-word">medium</span></td>
+            <td class="wrap-cell">A write open of one of those paths failed, from a container or an unconfirmed origin.</td>
+            <td class="wrap-cell mono" style="white-space:normal">process inside a container tried to open &lt;path&gt; for writing and the open failed</td>
+          </tr>
+          <tr>
+            <td class="risk" data-risk="low"><span class="risk-word">low</span></td>
+            <td class="wrap-cell">A host process in Cornela's own mount namespace asked to write one of those paths. The reason says <code>failed to open</code> instead of <code>opened</code> when the open failed.</td>
+            <td class="wrap-cell mono" style="white-space:normal">host process opened &lt;path&gt; for writing; informational without container origin</td>
+          </tr>
+          <tr>
+            <td class="risk" data-risk="high"><span class="risk-word">high</span></td>
+            <td class="wrap-cell">An <code>io_uring_setup</code> event from a container cgroup. Medium when host origin cannot be confirmed, low from a confirmed host process.</td>
+            <td class="wrap-cell mono" style="white-space:normal">process inside a container called io_uring_setup and seccomp did not block it; ring submissions bypass syscall tracepoints</td>
+          </tr>
+          <tr>
+            <td class="risk" data-risk="high"><span class="risk-word">high</span></td>
+            <td class="wrap-cell"><code>short_splice</code> from the process or its parent, then a UID transition from non-root to root, inside the window.</td>
+            <td class="wrap-cell mono" style="white-space:normal">process made a sub-page splice before a UID transition to root within the correlation window, the Dirty Pipe (CVE-2022-0847) shape; exploitation not confirmed</td>
+          </tr>
+          <tr>
+            <td class="risk" data-risk="high"><span class="risk-word">high</span></td>
+            <td class="wrap-cell">A process in a container execs while its working directory or a directory descriptor sits on a mount missing from its own mount table.</td>
+            <td class="wrap-cell mono" style="white-space:normal">process started inside a container holding a directory outside its mount namespace, the CVE-2024-21626 (Leaky Vessels) shape: &lt;handle&gt;</td>
+          </tr>
         </tbody>
       </table>
     </div>
@@ -1155,8 +1204,17 @@ events emitted: 0</pre>
       finding. The window is 30 seconds.
     </p>
 
+    <p class="note">
+      Every finding also carries <code>mitre_attack</code>, a MITRE ATT&amp;CK
+      technique ID, and <code>cis</code>, a CIS Docker Benchmark v1.6.0
+      control or <code>null</code>. The
+      <a href="https://github.com/chud-lori/cornela/blob/main/docs/detections.md">detection reference</a>
+      lists each mapping, the static host and container checks, and what the
+      probes cannot see.
+    </p>
+
     <details>
-      <summary>The 25 tracepoints the monitor attaches</summary>
+      <summary>The 30 tracepoints the monitor attaches</summary>
       <div class="details-body">
         <h4>Required: 10</h4>
         <p class="note">
@@ -1175,7 +1233,7 @@ events emitted: 0</pre>
           <li>tracepoint/syscalls/sys_enter_setregid</li>
           <li>tracepoint/syscalls/sys_enter_setresgid</li>
         </ul>
-        <h4 style="margin-top:20px">Optional: 15</h4>
+        <h4 style="margin-top:20px">Optional: 20</h4>
         <p class="note">
           Attached individually where the kernel offers them, skipped where it
           does not. Losing one costs the events and findings that depend on it,
@@ -1196,6 +1254,11 @@ events emitted: 0</pre>
           <li>tracepoint/syscalls/sys_enter_keyctl</li>
           <li>tracepoint/syscalls/sys_enter_add_key</li>
           <li>tracepoint/syscalls/sys_enter_request_key</li>
+          <li>tracepoint/syscalls/sys_enter_openat</li>
+          <li>tracepoint/syscalls/sys_exit_openat</li>
+          <li>tracepoint/syscalls/sys_enter_open</li>
+          <li>tracepoint/syscalls/sys_exit_open</li>
+          <li>tracepoint/syscalls/sys_enter_io_uring_setup</li>
           <li>tracepoint/sched/sched_process_exit</li>
         </ul>
       </div>
