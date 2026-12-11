@@ -40,6 +40,19 @@ impl EventType {
             Self::KeyringAccess => "keyring_access",
         }
     }
+
+    // Risk of the lone syscall; correlated verdicts live on SequenceFinding.
+    pub fn severity(&self) -> RiskLevel {
+        match self {
+            Self::ProcessExec | Self::GroupTransition | Self::AfAlgSocket => RiskLevel::Low,
+            Self::Splice
+            | Self::PrivilegeTransition
+            | Self::NamespaceChange
+            | Self::MountAttempt
+            | Self::KeyringAccess => RiskLevel::Medium,
+            Self::BpfAttempt | Self::CapabilityChange | Self::ModuleLoad => RiskLevel::High,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,8 +86,8 @@ impl RuntimeEvent {
         timestamp_ns: u64,
     ) -> Self {
         Self {
+            severity: event_type.severity(),
             event_type,
-            severity: RiskLevel::High,
             pid,
             ppid: None,
             uid: None,
@@ -109,6 +122,7 @@ pub struct SequenceTracker {
     window_ns: u64,
     states: HashMap<(u32, Option<String>), SequenceState>,
     events_since_expiry: u64,
+    host_mount_namespace: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -137,7 +151,15 @@ impl SequenceTracker {
             window_ns,
             states: HashMap::new(),
             events_since_expiry: 0,
+            host_mount_namespace: None,
         }
+    }
+
+    // Mount namespace Cornela runs in; events from it outside any container count as host-side.
+    #[allow(dead_code)]
+    pub fn with_host_mount_namespace(mut self, namespace: Option<String>) -> Self {
+        self.host_mount_namespace = namespace;
+        self
     }
 
     #[allow(dead_code)]
@@ -170,7 +192,8 @@ impl SequenceTracker {
         if let Some(finding) = namespace_mount_finding(state, self.window_ns) {
             findings.push(finding);
         }
-        if let Some(finding) = immediate_high_signal_finding(state, event) {
+        let origin = event_origin(event, self.host_mount_namespace.as_deref());
+        if let Some(finding) = immediate_high_signal_finding(state, event, origin) {
             findings.push(finding);
         }
 
@@ -261,14 +284,15 @@ fn copy_fail_pair_finding(state: &mut SequenceState, window_ns: u64) -> Option<S
 
     state.reported_copy_fail_pair = true;
 
+    // Any unprivileged process can produce this pair, so it is reported as reached, not exploited.
     Some(SequenceFinding {
-        severity: RiskLevel::High,
+        severity: RiskLevel::Medium,
         pid: state.pid,
         container_id: state.container_id.clone(),
         first_timestamp_ns: first,
         last_timestamp_ns: last,
         event_types: vec![EventType::AfAlgSocket, EventType::Splice],
-        reason: "process used AF_ALG and splice within the Copy Fail correlation window"
+        reason: "process reached the Copy Fail syscall shape (AF_ALG and splice) within the correlation window; exploitation not confirmed"
             .to_string(),
     })
 }
@@ -305,7 +329,7 @@ fn copy_fail_critical_finding(
             EventType::Splice,
             EventType::PrivilegeTransition,
         ],
-        reason: "process used AF_ALG and splice before a UID transition to root within the Copy Fail correlation window"
+        reason: "process used AF_ALG and splice before a UID transition to root within the correlation window"
             .to_string(),
     })
 }
@@ -338,25 +362,55 @@ fn namespace_mount_finding(state: &mut SequenceState, window_ns: u64) -> Option<
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventOrigin {
+    Container,
+    Host,
+    Unresolved,
+}
+
+// Cgroup and mount namespace come from the kernel, so the process cannot pick its origin.
+fn event_origin(event: &RuntimeEvent, host_mount_namespace: Option<&str>) -> EventOrigin {
+    if event.container_id.is_some() {
+        return EventOrigin::Container;
+    }
+    match (event.mount_namespace.as_deref(), host_mount_namespace) {
+        (Some(event_ns), Some(host_ns)) if event_ns == host_ns => EventOrigin::Host,
+        _ => EventOrigin::Unresolved,
+    }
+}
+
+fn kernel_extension_finding(origin: EventOrigin, action: &str) -> (RiskLevel, String) {
+    match origin {
+        EventOrigin::Container => (
+            RiskLevel::Critical,
+            format!("process inside a container attempted {action}"),
+        ),
+        EventOrigin::Unresolved => (
+            RiskLevel::High,
+            format!("process outside any container attempted {action}; host origin not confirmed"),
+        ),
+        EventOrigin::Host => (
+            RiskLevel::Low,
+            format!("host process attempted {action}; informational without container origin"),
+        ),
+    }
+}
+
 #[allow(dead_code)]
 fn immediate_high_signal_finding(
     state: &mut SequenceState,
     event: &RuntimeEvent,
+    origin: EventOrigin,
 ) -> Option<SequenceFinding> {
     let (severity, reason) = match event.event_type {
         EventType::BpfAttempt if !state.reported_bpf_attempt => {
             state.reported_bpf_attempt = true;
-            (
-                RiskLevel::Critical,
-                "process attempted to use the bpf syscall".to_string(),
-            )
+            kernel_extension_finding(origin, "to use the bpf syscall")
         }
         EventType::ModuleLoad if !state.reported_module_load => {
             state.reported_module_load = true;
-            (
-                RiskLevel::Critical,
-                "process attempted kernel module load or unload activity".to_string(),
-            )
+            kernel_extension_finding(origin, "kernel module load or unload activity")
         }
         EventType::CapabilityChange if !state.reported_capability_change => {
             state.reported_capability_change = true;
@@ -449,7 +503,7 @@ mod tests {
             123,
         );
 
-        assert_eq!(event.severity, RiskLevel::High);
+        assert_eq!(event.severity, RiskLevel::Low);
         assert_eq!(event.pid, 42);
         assert_eq!(event.syscall.as_deref(), Some("socket"));
     }
@@ -478,7 +532,8 @@ mod tests {
         let findings = tracker.observe(&second);
 
         assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].severity, RiskLevel::High);
+        assert_eq!(findings[0].severity, RiskLevel::Medium);
+        assert!(findings[0].reason.contains("exploitation not confirmed"));
     }
 
     #[test]
@@ -538,7 +593,7 @@ mod tests {
         let critical = tracker.observe(&third);
 
         assert_eq!(high.len(), 1);
-        assert_eq!(high[0].severity, RiskLevel::High);
+        assert_eq!(high[0].severity, RiskLevel::Medium);
         assert_eq!(critical.len(), 1);
         assert_eq!(critical[0].severity, RiskLevel::Critical);
     }
@@ -626,21 +681,81 @@ mod tests {
             .all(|finding| finding.severity != RiskLevel::Critical));
     }
 
-    #[test]
-    fn bpf_attempt_is_critical_immediate_signal() {
-        let mut tracker = SequenceTracker::new(50);
-        let event = RuntimeEvent::suspicious_syscall(
-            EventType::BpfAttempt,
+    fn kernel_extension_event(event_type: EventType, syscall: &str) -> RuntimeEvent {
+        RuntimeEvent::suspicious_syscall(
+            event_type,
             42,
             "worker".to_string(),
-            "bpf".to_string(),
-            "bpf command=5".to_string(),
+            syscall.to_string(),
+            "detail".to_string(),
             100,
-        );
+        )
+    }
+
+    #[test]
+    fn container_bpf_attempt_is_critical() {
+        let mut tracker =
+            SequenceTracker::new(50).with_host_mount_namespace(Some("mnt:[1]".into()));
+        let mut event = kernel_extension_event(EventType::BpfAttempt, "bpf");
+        event.container_id = Some("abc123".to_string());
+        event.mount_namespace = Some("mnt:[2]".to_string());
 
         let findings = tracker.observe(&event);
 
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].severity, RiskLevel::Critical);
+    }
+
+    #[test]
+    fn host_bpf_attempt_is_informational() {
+        let mut tracker =
+            SequenceTracker::new(50).with_host_mount_namespace(Some("mnt:[1]".into()));
+        let mut event = kernel_extension_event(EventType::BpfAttempt, "bpf");
+        event.mount_namespace = Some("mnt:[1]".to_string());
+
+        let findings = tracker.observe(&event);
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, RiskLevel::Low);
+        assert!(findings[0].reason.contains("informational"));
+    }
+
+    #[test]
+    fn host_module_load_is_informational() {
+        let mut tracker =
+            SequenceTracker::new(50).with_host_mount_namespace(Some("mnt:[1]".into()));
+        let mut event = kernel_extension_event(EventType::ModuleLoad, "module");
+        event.mount_namespace = Some("mnt:[1]".to_string());
+
+        let findings = tracker.observe(&event);
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, RiskLevel::Low);
+    }
+
+    #[test]
+    fn unresolved_origin_bpf_attempt_is_high_not_critical() {
+        let mut tracker =
+            SequenceTracker::new(50).with_host_mount_namespace(Some("mnt:[1]".into()));
+        let vanished = kernel_extension_event(EventType::BpfAttempt, "bpf");
+        let mut other_namespace = kernel_extension_event(EventType::ModuleLoad, "module");
+        other_namespace.pid = 43;
+        other_namespace.mount_namespace = Some("mnt:[9]".to_string());
+
+        let vanished_findings = tracker.observe(&vanished);
+        let other_findings = tracker.observe(&other_namespace);
+
+        assert_eq!(vanished_findings[0].severity, RiskLevel::High);
+        assert_eq!(other_findings[0].severity, RiskLevel::High);
+    }
+
+    #[test]
+    fn event_severity_follows_event_type() {
+        assert_eq!(EventType::ProcessExec.severity(), RiskLevel::Low);
+        assert_eq!(EventType::AfAlgSocket.severity(), RiskLevel::Low);
+        assert_eq!(EventType::Splice.severity(), RiskLevel::Medium);
+        assert_eq!(EventType::MountAttempt.severity(), RiskLevel::Medium);
+        assert_eq!(EventType::BpfAttempt.severity(), RiskLevel::High);
+        assert_eq!(EventType::ModuleLoad.severity(), RiskLevel::High);
     }
 }

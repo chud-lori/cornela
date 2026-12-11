@@ -138,7 +138,7 @@ Examples:
 socket(AF_ALG) + splice()
 ```
 
-This is high signal for Copy Fail-style investigation.
+This shows the Copy Fail syscall shape was reached. Any unprivileged process can produce it, so Cornela reports it as medium and states that exploitation is not confirmed.
 
 ```text
 socket(AF_ALG) + splice() + UID transition to root
@@ -160,6 +160,8 @@ Some events are high-signal by themselves:
 - opening Docker socket or selected kernel control paths
 
 These do not prove exploitation, but they are worth immediate review when seen from a container or untrusted process.
+
+Host agents such as systemd and network or observability tooling call `bpf` and load modules routinely, so those two are critical only when the process sits in a container cgroup. A process outside any container whose host origin cannot be confirmed is high. A process confirmed to share Cornela's mount namespace on the host is low and informational.
 
 ## Event Enrichment
 

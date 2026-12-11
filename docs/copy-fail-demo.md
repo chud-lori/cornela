@@ -214,7 +214,7 @@ That combination is why Cornela tracks `socket(AF_ALG)` and `splice()` as a sequ
 
 Cornela relevance:
 
-- `socket(AF_ALG) + splice()` inside the correlation window produces a Copy Fail-style sequence finding
+- `socket(AF_ALG) + splice()` inside the correlation window produces a medium Copy Fail-shape finding that states exploitation is not confirmed
 - if the process is inside a container, userspace enrichment attempts to attach container/cgroup context
 
 ### 7. Drain Or Complete The Crypto Operation
@@ -359,7 +359,7 @@ Live eBPF monitoring checks include:
 
 Cornela then correlates events by process and container context.
 
-For Copy Fail-style behavior, the main high-signal chain is:
+For Copy Fail-style behavior, the first chain Cornela reports is the syscall shape. Any unprivileged process can reach it, including the safe demo below, so it is reported as medium and not as confirmed exploitation:
 
 ```text
 socket(AF_ALG) + splice()
@@ -433,7 +433,7 @@ done: Cornela should report AF_ALG + splice correlation
 Expected Cornela finding:
 
 ```text
-process used AF_ALG and splice within the Copy Fail correlation window
+process reached the Copy Fail syscall shape (AF_ALG and splice) within the correlation window; exploitation not confirmed
 ```
 
 ## Safe Container Demo

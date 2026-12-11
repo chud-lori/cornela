@@ -903,9 +903,9 @@ Events:
 - type=bpf_attempt pid=4242 uid=unknown comm=python3 container=simulated-container syscall=bpf detail=bpf command=5
 
 Sequence Findings:
-- risk=high pid=4242 container=simulated-container reason=process used AF_ALG and splice within the Copy Fail correlation window
-- risk=critical pid=4242 container=simulated-container reason=process used AF_ALG and splice before a UID transition to root within the Copy Fail correlation window
-- risk=critical pid=4242 container=simulated-container reason=process attempted to use the bpf syscall</pre>
+- risk=medium pid=4242 container=simulated-container reason=process reached the Copy Fail syscall shape (AF_ALG and splice) within the correlation window; exploitation not confirmed
+- risk=critical pid=4242 container=simulated-container reason=process used AF_ALG and splice before a UID transition to root within the correlation window
+- risk=critical pid=4242 container=simulated-container reason=process inside a container attempted to use the bpf syscall</pre>
       </div>
       <p class="note">
         The probe line is shortened here: the real line lists all 25 planned
@@ -955,11 +955,11 @@ Sequence Findings:
           <span class="copy-state" data-copy-state aria-live="polite"></span>
           <button class="btn btn-sm" type="button" aria-label="Copy cornela monitor --simulate --jsonl" data-copy-target="out-jsonl">Copy</button>
         </div>
-        <pre id="out-jsonl" tabindex="0">{"type":"af_alg_socket","severity":"high","pid":4242,"ppid":null,"uid":null,"gid":null,"comm":"python3","command_line":null,"container_id":"simulated-container","cgroup_path":"/docker/simulated-container","pid_namespace":null,"mount_namespace":null,"network_namespace":null,"syscall":"socket","detail":"family=AF_ALG","timestamp_ns":1000}
-{"type":"splice","severity":"high","pid":4242,...,"syscall":"splice","detail":"splice called","timestamp_ns":2000}
-{"severity":"high","pid":4242,"container_id":"simulated-container","first_timestamp_ns":1000,"last_timestamp_ns":2000,"event_types":["af_alg_socket","splice"],"reason":"process used AF_ALG and splice within the Copy Fail correlation window"}
-{"type":"privilege_transition","severity":"high","pid":4242,...,"syscall":"setuid","detail":"target_uid=0","timestamp_ns":3000}
-{"severity":"critical","pid":4242,"container_id":"simulated-container","first_timestamp_ns":1000,"last_timestamp_ns":3000,"event_types":["af_alg_socket","splice","privilege_transition"],"reason":"process used AF_ALG and splice before a UID transition to root within the Copy Fail correlation window"}</pre>
+        <pre id="out-jsonl" tabindex="0">{"type":"af_alg_socket","severity":"low","pid":4242,"ppid":null,"uid":null,"gid":null,"comm":"python3","command_line":null,"container_id":"simulated-container","cgroup_path":"/docker/simulated-container","pid_namespace":null,"mount_namespace":null,"network_namespace":null,"syscall":"socket","detail":"family=AF_ALG","timestamp_ns":1000}
+{"type":"splice","severity":"medium","pid":4242,...,"syscall":"splice","detail":"splice called","timestamp_ns":2000}
+{"severity":"medium","pid":4242,"container_id":"simulated-container","first_timestamp_ns":1000,"last_timestamp_ns":2000,"event_types":["af_alg_socket","splice"],"reason":"process reached the Copy Fail syscall shape (AF_ALG and splice) within the correlation window; exploitation not confirmed"}
+{"type":"privilege_transition","severity":"medium","pid":4242,...,"syscall":"setuid","detail":"target_uid=0","timestamp_ns":3000}
+{"severity":"critical","pid":4242,"container_id":"simulated-container","first_timestamp_ns":1000,"last_timestamp_ns":3000,"event_types":["af_alg_socket","splice","privilege_transition"],"reason":"process used AF_ALG and splice before a UID transition to root within the correlation window"}</pre>
       </div>
       <p class="note">
         Lines two, four and five are abbreviated at the marked point so the
@@ -1071,12 +1071,15 @@ events emitted: 0</pre>
 
     <p class="note">
       The default filter also drops two kinds of noise that would otherwise pass:
-      anything whose <code>comm</code> is <code>cornela</code> itself, and
-      namespace, mount, capability, keyring, UID, and GID events coming from
-      <code>runc</code>, <code>containerd</code>, <code>dockerd</code>,
-      <code>containerd-shim</code>, or <code>docker-init</code>, which is what
-      normal container startup looks like. <code>--all-events</code> turns both
-      the filter and the suppression off.
+      events from Cornela's own process ID, and namespace, mount, capability,
+      keyring, UID, and GID events from a verified container runtime, which is
+      what normal container startup looks like. A runtime is verified by its
+      executable, not its name: a root-owned <code>runc</code>,
+      <code>containerd</code>, or <code>dockerd</code> binary running outside
+      any container cgroup in Cornela's mount namespace, or a
+      <code>runc</code> init child of one. A process that only names itself
+      after Cornela or a runtime is still reported. <code>--all-events</code>
+      turns both the filter and the suppression off.
     </p>
 
     <h3>Sequence findings</h3>
@@ -1088,14 +1091,14 @@ events emitted: 0</pre>
         </thead>
         <tbody>
           <tr>
-            <td class="risk" data-risk="high"><span class="risk-word">high</span></td>
-            <td class="wrap-cell"><code>af_alg_socket</code> and <code>splice</code> from one process inside the window.</td>
-            <td class="wrap-cell mono" style="white-space:normal">process used AF_ALG and splice within the Copy Fail correlation window</td>
+            <td class="risk" data-risk="medium"><span class="risk-word">medium</span></td>
+            <td class="wrap-cell"><code>af_alg_socket</code> and <code>splice</code> from one process inside the window. Any unprivileged process can produce this pair.</td>
+            <td class="wrap-cell mono" style="white-space:normal">process reached the Copy Fail syscall shape (AF_ALG and splice) within the correlation window; exploitation not confirmed</td>
           </tr>
           <tr>
             <td class="risk" data-risk="critical"><span class="risk-word">critical</span></td>
             <td class="wrap-cell">The pair above, plus a UID transition to root inside the same window.</td>
-            <td class="wrap-cell mono" style="white-space:normal">process used AF_ALG and splice before a UID transition to root within the Copy Fail correlation window</td>
+            <td class="wrap-cell mono" style="white-space:normal">process used AF_ALG and splice before a UID transition to root within the correlation window</td>
           </tr>
           <tr>
             <td class="risk" data-risk="high"><span class="risk-word">high</span></td>
@@ -1104,13 +1107,33 @@ events emitted: 0</pre>
           </tr>
           <tr>
             <td class="risk" data-risk="critical"><span class="risk-word">critical</span></td>
-            <td class="wrap-cell">A <code>bpf_attempt</code> event. Reported once per process.</td>
-            <td class="wrap-cell mono" style="white-space:normal">process attempted to use the bpf syscall</td>
+            <td class="wrap-cell">A <code>bpf_attempt</code> event from a process in a container cgroup. Reported once per process.</td>
+            <td class="wrap-cell mono" style="white-space:normal">process inside a container attempted to use the bpf syscall</td>
+          </tr>
+          <tr>
+            <td class="risk" data-risk="high"><span class="risk-word">high</span></td>
+            <td class="wrap-cell">A <code>bpf_attempt</code> event from outside any container when host origin cannot be confirmed. Reported once per process.</td>
+            <td class="wrap-cell mono" style="white-space:normal">process outside any container attempted to use the bpf syscall; host origin not confirmed</td>
+          </tr>
+          <tr>
+            <td class="risk" data-risk="low"><span class="risk-word">low</span></td>
+            <td class="wrap-cell">A <code>bpf_attempt</code> event from a host process in Cornela's own mount namespace. Reported once per process.</td>
+            <td class="wrap-cell mono" style="white-space:normal">host process attempted to use the bpf syscall; informational without container origin</td>
           </tr>
           <tr>
             <td class="risk" data-risk="critical"><span class="risk-word">critical</span></td>
-            <td class="wrap-cell">A <code>module_load</code> event. Reported once per process.</td>
-            <td class="wrap-cell mono" style="white-space:normal">process attempted kernel module load or unload activity</td>
+            <td class="wrap-cell">A <code>module_load</code> event from a process in a container cgroup. Reported once per process.</td>
+            <td class="wrap-cell mono" style="white-space:normal">process inside a container attempted kernel module load or unload activity</td>
+          </tr>
+          <tr>
+            <td class="risk" data-risk="high"><span class="risk-word">high</span></td>
+            <td class="wrap-cell">A <code>module_load</code> event from outside any container when host origin cannot be confirmed. Reported once per process.</td>
+            <td class="wrap-cell mono" style="white-space:normal">process outside any container attempted kernel module load or unload activity; host origin not confirmed</td>
+          </tr>
+          <tr>
+            <td class="risk" data-risk="low"><span class="risk-word">low</span></td>
+            <td class="wrap-cell">A <code>module_load</code> event from a host process in Cornela's own mount namespace. Reported once per process.</td>
+            <td class="wrap-cell mono" style="white-space:normal">host process attempted kernel module load or unload activity; informational without container origin</td>
           </tr>
           <tr>
             <td class="risk" data-risk="high"><span class="risk-word">high</span></td>

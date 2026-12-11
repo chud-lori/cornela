@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 use crate::container;
 use crate::event::{EventType, RuntimeEvent, SequenceFinding, SequenceTracker};
-use crate::risk::RiskLevel;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitorStatus {
@@ -295,8 +294,10 @@ fn run_loader(options: &MonitorOptions) -> Result<MonitorRun, String> {
     let deadline = options
         .duration_seconds
         .map(|seconds| Instant::now() + Duration::from_secs(seconds));
-    let mut tracker = SequenceTracker::copy_fail_default();
+    let mut tracker = SequenceTracker::copy_fail_default()
+        .with_host_mount_namespace(container::own_mount_namespace());
     let mut enrichment = container::EnrichmentCache::new();
+    let self_pid = std::process::id();
     let mut findings = Vec::new();
     let mut events = Vec::new();
     let mut events_seen = 0_u64;
@@ -312,7 +313,12 @@ fn run_loader(options: &MonitorOptions) -> Result<MonitorRun, String> {
                 }
                 enrichment.enrich(&mut event);
                 events_seen += 1;
-                if should_suppress_event(&event, options.event_filter) {
+                if should_suppress_event(
+                    &event,
+                    options.event_filter,
+                    self_pid,
+                    container::trusted_host_executable,
+                ) {
                     continue;
                 }
 
@@ -403,7 +409,7 @@ fn simulate_run(options: &MonitorOptions) -> MonitorRun {
 
     for event in &events {
         events_seen += 1;
-        if should_suppress_event(event, options.event_filter) {
+        if should_suppress_event(event, options.event_filter, std::process::id(), |_| None) {
             continue;
         }
         let emit_event = should_emit_event(event, options.event_filter);
@@ -464,12 +470,17 @@ fn should_emit_event(event: &RuntimeEvent, filter: EventFilter) -> bool {
     }
 }
 
-fn should_suppress_event(event: &RuntimeEvent, filter: EventFilter) -> bool {
+fn should_suppress_event(
+    event: &RuntimeEvent,
+    filter: EventFilter,
+    self_pid: u32,
+    trusted_host_executable: impl Fn(u32) -> Option<String>,
+) -> bool {
     if matches!(filter, EventFilter::All) {
         return false;
     }
 
-    if event.comm == "cornela" {
+    if event.pid == self_pid {
         return true;
     }
 
@@ -479,20 +490,32 @@ fn should_suppress_event(event: &RuntimeEvent, filter: EventFilter) -> bool {
         | EventType::CapabilityChange
         | EventType::KeyringAccess
         | EventType::PrivilegeTransition
-        | EventType::GroupTransition => is_runtime_setup_noise(event),
+        | EventType::GroupTransition => is_runtime_setup_noise(event, trusted_host_executable),
         _ => false,
     }
 }
 
-fn is_runtime_setup_noise(event: &RuntimeEvent) -> bool {
+// comm is process-controlled, so it only pre-filters; trust comes from the verified executable.
+fn is_runtime_setup_noise(
+    event: &RuntimeEvent,
+    trusted_host_executable: impl Fn(u32) -> Option<String>,
+) -> bool {
+    if !is_runtime_name(&event.comm) {
+        return false;
+    }
+    if trusted_host_executable(event.pid).is_some_and(|exe| is_runtime_name(&exe)) {
+        return true;
+    }
+    // runc init joins the container cgroup before setup, so it is trusted through a verified runc parent.
     event.comm.starts_with("runc")
-        || event.comm.starts_with("containerd")
-        || event.comm == "dockerd"
-        || event.command_line.as_deref().is_some_and(|command| {
-            command.contains("/runc")
-                || command.contains("containerd-shim")
-                || command.contains("docker-init")
-        })
+        && event
+            .ppid
+            .and_then(&trusted_host_executable)
+            .is_some_and(|exe| exe.starts_with("runc"))
+}
+
+fn is_runtime_name(name: &str) -> bool {
+    name.starts_with("runc") || name.starts_with("containerd") || name == "dockerd"
 }
 
 fn reached_max_events(events_seen: u64, max_events: Option<u64>) -> bool {
@@ -644,8 +667,8 @@ impl RawBpfEvent {
         };
 
         RuntimeEvent {
+            severity: event_type.severity(),
             event_type,
-            severity: RiskLevel::Medium,
             pid: self.pid,
             ppid: None,
             uid: Some(self.uid),
@@ -693,6 +716,7 @@ fn comm_to_string(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::risk::RiskLevel;
 
     #[test]
     fn includes_expected_probe_plan() {
@@ -742,6 +766,24 @@ mod tests {
     }
 
     #[test]
+    fn raw_event_severity_follows_event_type() {
+        let raw = |event_type| RawBpfEvent {
+            timestamp_ns: 1,
+            event_type,
+            pid: 42,
+            uid: 1000,
+            gid: 1000,
+            syscall_arg0: 0,
+            comm: [0_u8; 16],
+        };
+
+        assert_eq!(raw(3).into_runtime_event().severity, RiskLevel::Low);
+        assert_eq!(raw(7).into_runtime_event().severity, RiskLevel::Medium);
+        assert_eq!(raw(8).into_runtime_event().severity, RiskLevel::High);
+        assert_eq!(raw(10).into_runtime_event().severity, RiskLevel::High);
+    }
+
+    #[test]
     fn sums_dropped_events_across_cpus() {
         assert_eq!(sum_per_cpu(&[]), 0);
         assert_eq!(sum_per_cpu(&[3, 0, 7, 1]), 11);
@@ -766,7 +808,7 @@ mod tests {
         assert!(run
             .findings
             .iter()
-            .any(|finding| finding.severity == RiskLevel::High));
+            .any(|finding| finding.severity == RiskLevel::Medium));
         assert!(run
             .findings
             .iter()
@@ -790,7 +832,7 @@ mod tests {
         assert!(run
             .findings
             .iter()
-            .any(|finding| finding.severity == RiskLevel::High));
+            .any(|finding| finding.severity == RiskLevel::Medium));
         assert!(!run
             .findings
             .iter()
@@ -830,33 +872,116 @@ mod tests {
         assert!(should_emit_event(&exec, EventFilter::All));
     }
 
-    #[test]
-    fn default_filter_suppresses_cornela_self_events() {
-        let event = RuntimeEvent::suspicious_syscall(
-            EventType::BpfAttempt,
-            1,
-            "cornela".to_string(),
-            "bpf".to_string(),
-            "bpf command=5".to_string(),
-            1,
-        );
+    fn untrusted(_: u32) -> Option<String> {
+        None
+    }
 
-        assert!(should_suppress_event(&event, EventFilter::Interesting));
-        assert!(!should_suppress_event(&event, EventFilter::All));
+    fn event(event_type: EventType, pid: u32, comm: &str) -> RuntimeEvent {
+        RuntimeEvent::suspicious_syscall(
+            event_type,
+            pid,
+            comm.to_string(),
+            "syscall".to_string(),
+            "detail".to_string(),
+            1,
+        )
     }
 
     #[test]
-    fn default_filter_suppresses_runtime_setup_noise() {
-        let event = RuntimeEvent::suspicious_syscall(
-            EventType::MountAttempt,
-            1,
-            "runc".to_string(),
-            "mount".to_string(),
-            "mount flags=1".to_string(),
-            1,
-        );
+    fn default_filter_suppresses_cornela_self_events_by_pid() {
+        let own = event(EventType::BpfAttempt, 7, "anything");
 
-        assert!(should_suppress_event(&event, EventFilter::Interesting));
-        assert!(!should_suppress_event(&event, EventFilter::All));
+        assert!(should_suppress_event(
+            &own,
+            EventFilter::Interesting,
+            7,
+            untrusted
+        ));
+        assert!(!should_suppress_event(&own, EventFilter::All, 7, untrusted));
+    }
+
+    #[test]
+    fn process_named_cornela_is_not_suppressed() {
+        let impostor = event(EventType::BpfAttempt, 8, "cornela");
+
+        assert!(!should_suppress_event(
+            &impostor,
+            EventFilter::Interesting,
+            7,
+            untrusted
+        ));
+    }
+
+    #[test]
+    fn default_filter_suppresses_verified_runtime_setup_noise() {
+        let mount = event(EventType::MountAttempt, 1, "runc");
+        let runc = |pid: u32| (pid == 1).then(|| "runc".to_string());
+
+        assert!(should_suppress_event(
+            &mount,
+            EventFilter::Interesting,
+            7,
+            runc
+        ));
+        assert!(!should_suppress_event(&mount, EventFilter::All, 7, runc));
+    }
+
+    #[test]
+    fn process_named_runc_without_verified_identity_is_not_suppressed() {
+        let mut mount = event(EventType::MountAttempt, 1, "runc");
+        mount.command_line = Some("/usr/bin/runc init".to_string());
+        let mut shim_named = event(EventType::NamespaceChange, 2, "containerd-shim");
+        shim_named.command_line = Some("containerd-shim -namespace moby".to_string());
+        let mut cmdline_only = event(EventType::MountAttempt, 3, "sh");
+        cmdline_only.command_line = Some("/tmp/runc".to_string());
+
+        for spoofed in [&mount, &shim_named, &cmdline_only] {
+            assert!(!should_suppress_event(
+                spoofed,
+                EventFilter::Interesting,
+                7,
+                untrusted
+            ));
+        }
+    }
+
+    #[test]
+    fn verified_executable_alone_does_not_suppress_non_runtime_comm() {
+        let mount = event(EventType::MountAttempt, 1, "bash");
+        let runc = |_: u32| Some("runc".to_string());
+
+        assert!(!should_suppress_event(
+            &mount,
+            EventFilter::Interesting,
+            7,
+            runc
+        ));
+    }
+
+    #[test]
+    fn runc_init_child_is_trusted_only_through_verified_runc_parent() {
+        let mut init = event(EventType::MountAttempt, 50, "runc:[2:INIT]");
+        init.ppid = Some(10);
+        let parent_is_runc = |pid: u32| (pid == 10).then(|| "runc".to_string());
+        let parent_is_shim = |pid: u32| (pid == 10).then(|| "containerd-shim-runc-v2".to_string());
+
+        assert!(should_suppress_event(
+            &init,
+            EventFilter::Interesting,
+            7,
+            parent_is_runc
+        ));
+        assert!(!should_suppress_event(
+            &init,
+            EventFilter::Interesting,
+            7,
+            parent_is_shim
+        ));
+        assert!(!should_suppress_event(
+            &init,
+            EventFilter::Interesting,
+            7,
+            untrusted
+        ));
     }
 }

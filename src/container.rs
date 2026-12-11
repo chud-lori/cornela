@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -129,6 +130,28 @@ pub fn discover_containers() -> Vec<ContainerInfo> {
 pub fn enrich_event(event: &mut RuntimeEvent) {
     let fields = read_enrichment(event.pid);
     apply_enrichment(event, &fields);
+}
+
+#[allow(dead_code)]
+pub fn own_mount_namespace() -> Option<String> {
+    read_namespace_link(std::process::id(), "mnt")
+}
+
+// Executable basename of a host-side pid: outside container cgroups, in Cornela's mount namespace, root-owned binary.
+#[allow(dead_code)]
+pub fn trusted_host_executable(pid: u32) -> Option<String> {
+    if read_process_cgroup(pid).is_some() {
+        return None;
+    }
+    if read_namespace_link(pid, "mnt")? != own_mount_namespace()? {
+        return None;
+    }
+    let exe = PathBuf::from(format!("/proc/{pid}/exe"));
+    if fs::metadata(&exe).ok()?.uid() != 0 {
+        return None;
+    }
+    let target = fs::read_link(&exe).ok()?;
+    Some(target.file_name()?.to_string_lossy().to_string())
 }
 
 #[derive(Debug, Clone, Default)]

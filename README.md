@@ -49,7 +49,7 @@ Cornela combines static audit signals with live kernel telemetry.
 5. Userspace enriches each kernel event with container/process metadata, filters routine noise, and tracks suspicious sequences over a short time window.
 6. Cornela reports findings with severity, reason, affected process/container context, and machine-readable output when requested.
 
-The important part is correlation. Cornela does not alert just because one syscall happened. It looks for meaningful chains, such as a process using AF_ALG and `splice()` close together, then raises the severity if that activity is followed by a root UID transition.
+The important part is correlation. Cornela does not alert just because one syscall happened. It looks for meaningful chains, such as a process using AF_ALG and `splice()` close together, then raises the severity if that activity is followed by a root UID transition. Any unprivileged process can produce the AF_ALG and `splice()` pair on its own, so that finding is medium and says exploitation is not confirmed; the root UID transition is what makes it critical.
 
 For a fuller explanation of the Linux, container, and eBPF internals, see [How Cornela Works](docs/how-cornela-works.md). For a reader-friendly Copy Fail walkthrough and safe demo, see [Copy Fail Demo Guide](docs/copy-fail-demo.md). For authorized assessment workflows and reporting guidance, see [Pentest Validation Guide](docs/pentest-validation.md).
 
@@ -318,7 +318,7 @@ docker run --rm -v "$PWD/scripts:/scripts:ro" python:3.12-slim python /scripts/d
 Expected Cornela finding:
 
 ```text
-process used AF_ALG and splice within the Copy Fail correlation window
+process reached the Copy Fail syscall shape (AF_ALG and splice) within the correlation window; exploitation not confirmed
 ```
 
 ## Requirements
@@ -332,6 +332,7 @@ Runtime monitoring requires:
 - kernel support for BPF ring buffers
 - ten required syscall tracepoints: socket enter and exit, `splice`, process exec, and the setuid and setgid families. The monitor stops if any of them fails to attach
 - fifteen optional syscall tracepoints: namespace, mount, BPF, capability, module, keyring, and process exit. Each is skipped on its own when the kernel does not offer it
+- the host's initial PID namespace. Events carry host PIDs, and Cornela uses them to read `/proc` and to recognise its own events. Inside a nested PID namespace, enrichment fails and Cornela's own `bpf` calls are reported
 
 On macOS, Docker Desktop runs containers inside a Linux VM. Run Cornela inside the Linux VM or on the real Linux server, not on the macOS host.
 
