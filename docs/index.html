@@ -903,9 +903,9 @@ Events:
 - type=bpf_attempt pid=4242 uid=unknown comm=python3 container=simulated-container syscall=bpf detail=bpf command=5
 
 Sequence Findings:
-- risk=high pid=4242 container=simulated-container reason=process used AF_ALG and splice within the Copy Fail correlation window
-- risk=critical pid=4242 container=simulated-container reason=process used AF_ALG and splice before a UID transition to root within the Copy Fail correlation window
-- risk=critical pid=4242 container=simulated-container reason=process attempted to use the bpf syscall</pre>
+- risk=medium pid=4242 container=simulated-container reason=process reached the Copy Fail syscall shape (AF_ALG and splice) within the correlation window; exploitation not confirmed
+- risk=critical pid=4242 container=simulated-container reason=process used AF_ALG and splice before a UID transition to root within the correlation window
+- risk=critical pid=4242 container=simulated-container reason=process inside a container attempted to use the bpf syscall</pre>
       </div>
       <p class="note">
         The probe line is shortened here: the real line lists all 25 planned
@@ -955,11 +955,11 @@ Sequence Findings:
           <span class="copy-state" data-copy-state aria-live="polite"></span>
           <button class="btn btn-sm" type="button" aria-label="Copy cornela monitor --simulate --jsonl" data-copy-target="out-jsonl">Copy</button>
         </div>
-        <pre id="out-jsonl" tabindex="0">{"type":"af_alg_socket","severity":"high","pid":4242,"ppid":null,"uid":null,"gid":null,"comm":"python3","command_line":null,"container_id":"simulated-container","cgroup_path":"/docker/simulated-container","pid_namespace":null,"mount_namespace":null,"network_namespace":null,"syscall":"socket","detail":"family=AF_ALG","timestamp_ns":1000}
-{"type":"splice","severity":"high","pid":4242,...,"syscall":"splice","detail":"splice called","timestamp_ns":2000}
-{"severity":"high","pid":4242,"container_id":"simulated-container","first_timestamp_ns":1000,"last_timestamp_ns":2000,"event_types":["af_alg_socket","splice"],"reason":"process used AF_ALG and splice within the Copy Fail correlation window"}
-{"type":"privilege_transition","severity":"high","pid":4242,...,"syscall":"setuid","detail":"target_uid=0","timestamp_ns":3000}
-{"severity":"critical","pid":4242,"container_id":"simulated-container","first_timestamp_ns":1000,"last_timestamp_ns":3000,"event_types":["af_alg_socket","splice","privilege_transition"],"reason":"process used AF_ALG and splice before a UID transition to root within the Copy Fail correlation window"}</pre>
+        <pre id="out-jsonl" tabindex="0">{"type":"af_alg_socket","severity":"low","pid":4242,"ppid":null,"uid":null,"gid":null,"comm":"python3","command_line":null,"container_id":"simulated-container","cgroup_path":"/docker/simulated-container","pid_namespace":null,"mount_namespace":null,"network_namespace":null,"syscall":"socket","detail":"family=AF_ALG","timestamp_ns":1000}
+{"type":"splice","severity":"medium","pid":4242,...,"syscall":"splice","detail":"splice called","timestamp_ns":2000}
+{"severity":"medium","pid":4242,"container_id":"simulated-container","first_timestamp_ns":1000,"last_timestamp_ns":2000,"event_types":["af_alg_socket","splice"],"reason":"process reached the Copy Fail syscall shape (AF_ALG and splice) within the correlation window; exploitation not confirmed"}
+{"type":"privilege_transition","severity":"medium","pid":4242,...,"syscall":"setuid","detail":"target_uid=0","timestamp_ns":3000}
+{"severity":"critical","pid":4242,"container_id":"simulated-container","first_timestamp_ns":1000,"last_timestamp_ns":3000,"event_types":["af_alg_socket","splice","privilege_transition"],"reason":"process used AF_ALG and splice before a UID transition to root within the correlation window"}</pre>
       </div>
       <p class="note">
         Lines two, four and five are abbreviated at the marked point so the

@@ -332,6 +332,7 @@ Runtime monitoring requires:
 - kernel support for BPF ring buffers
 - ten required syscall tracepoints: socket enter and exit, `splice`, process exec, and the setuid and setgid families. The monitor stops if any of them fails to attach
 - fifteen optional syscall tracepoints: namespace, mount, BPF, capability, module, keyring, and process exit. Each is skipped on its own when the kernel does not offer it
+- the host's initial PID namespace. Events carry host PIDs, and Cornela uses them to read `/proc` and to recognise its own events. Inside a nested PID namespace, enrichment fails and Cornela's own `bpf` calls are reported
 
 On macOS, Docker Desktop runs containers inside a Linux VM. Run Cornela inside the Linux VM or on the real Linux server, not on the macOS host.
 
