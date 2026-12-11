@@ -4,8 +4,10 @@ use crate::container::{
 };
 use crate::cve::{CveScanResult, KernelAssessment};
 use crate::event::{RuntimeEvent, SequenceFinding};
+use crate::mapping::Mapping;
 use crate::monitor::{MonitorRun, MonitorStatus};
 use crate::report::AuditReport;
+use crate::risk::RiskFinding;
 
 pub fn report_to_json(report: &AuditReport) -> String {
     let mut json = String::new();
@@ -352,15 +354,49 @@ fn sequence_finding_json(finding: &SequenceFinding, indent: usize) -> String {
         .map(|event_type| event_type.as_str().to_string())
         .collect::<Vec<_>>();
     format!(
-        "{{\"severity\":{},\"pid\":{},\"container_id\":{},\"first_timestamp_ns\":{},\"last_timestamp_ns\":{},\"event_types\":{},\"reason\":{}}}",
+        "{{\"severity\":{},\"pid\":{},\"container_id\":{},\"first_timestamp_ns\":{},\"last_timestamp_ns\":{},\"event_types\":{},\"reason\":{},{}}}",
         quoted(finding.severity.as_str()),
         finding.pid,
         option_string(finding.container_id.as_deref()),
         finding.first_timestamp_ns,
         finding.last_timestamp_ns,
         string_array(&event_types, indent),
-        quoted(&finding.reason)
+        quoted(&finding.reason),
+        mapping_fields(Some(&finding.mapping))
     )
+}
+
+fn mapping_fields(mapping: Option<&Mapping>) -> String {
+    format!(
+        "\"mitre_attack\":{},\"cis\":{}",
+        option_string(mapping.map(|mapping| mapping.mitre)),
+        option_string(mapping.and_then(Mapping::cis_reference).as_deref())
+    )
+}
+
+fn risk_findings_json(findings: &[RiskFinding], indent: usize) -> String {
+    if findings.is_empty() {
+        return "[]".to_string();
+    }
+
+    let mut json = String::new();
+    json.push_str("[\n");
+    for (index, finding) in findings.iter().enumerate() {
+        json.push_str(&indent_str(indent + 1));
+        json.push_str(&format!(
+            "{{\"severity\":{},\"message\":{},{}}}",
+            quoted(finding.level.as_str()),
+            quoted(&finding.message),
+            mapping_fields(finding.mapping.as_ref())
+        ));
+        if index + 1 != findings.len() {
+            json.push(',');
+        }
+        json.push('\n');
+    }
+    json.push_str(&indent_str(indent));
+    json.push(']');
+    json
 }
 
 fn metadata_json(report: &AuditReport) -> String {
@@ -451,6 +487,34 @@ fn host_json(report: &AuditReport) -> String {
     field(
         &mut json,
         2,
+        "unprivileged_userns_allowed",
+        &option_bool(host.unprivileged_userns_allowed),
+        true,
+    );
+    field(
+        &mut json,
+        2,
+        "unprivileged_bpf_disabled",
+        &option_u8(host.unprivileged_bpf_disabled),
+        true,
+    );
+    field(
+        &mut json,
+        2,
+        "io_uring_disabled",
+        &option_u8(host.io_uring_disabled),
+        true,
+    );
+    field(
+        &mut json,
+        2,
+        "runc_version",
+        &option_string(host.runc_version.as_deref()),
+        true,
+    );
+    field(
+        &mut json,
+        2,
         "runtimes",
         &string_array(&host.runtimes, 2),
         true,
@@ -474,6 +538,13 @@ fn host_json(report: &AuditReport) -> String {
         2,
         "reasons",
         &string_array(&host.reasons, 2),
+        true,
+    );
+    field(
+        &mut json,
+        2,
+        "findings",
+        &risk_findings_json(&host.findings, 2),
         false,
     );
     json.push_str("  }");
@@ -558,6 +629,13 @@ fn cve_scan_json(scan: &CveScanResult, indent: usize) -> String {
         indent + 1,
         "reasons",
         &string_array(&scan.reasons, indent + 1),
+        true,
+    );
+    field(
+        &mut json,
+        indent + 1,
+        "findings",
+        &risk_findings_json(&scan.findings, indent + 1),
         true,
     );
     field(
@@ -697,6 +775,13 @@ fn container_json(container: &ContainerInfo, indent: usize) -> String {
     field(
         &mut json,
         indent + 1,
+        "host_mount_leaks",
+        &string_array(&container.host_mount_leaks, indent + 1),
+        true,
+    );
+    field(
+        &mut json,
+        indent + 1,
         "risk",
         &format!("\"{}\"", container.risk.as_str()),
         true,
@@ -706,6 +791,13 @@ fn container_json(container: &ContainerInfo, indent: usize) -> String {
         indent + 1,
         "reasons",
         &string_array(&container.reasons, indent + 1),
+        true,
+    );
+    field(
+        &mut json,
+        indent + 1,
+        "findings",
+        &risk_findings_json(&container.findings, indent + 1),
         false,
     );
     json.push_str(&indent_str(indent));
@@ -750,12 +842,14 @@ fn namespace_risk_json(namespace: &NamespaceRisk) -> String {
 
 fn capability_json(capability: &CapabilityInfo) -> String {
     format!(
-        "{{\"effective_hex\":{},\"cap_sys_admin\":{},\"cap_sys_module\":{},\"cap_sys_ptrace\":{},\"cap_net_admin\":{}}}",
+        "{{\"effective_hex\":{},\"cap_sys_admin\":{},\"cap_sys_module\":{},\"cap_sys_ptrace\":{},\"cap_net_admin\":{},\"cap_bpf\":{},\"cap_dac_read_search\":{}}}",
         option_string(capability.effective_hex.as_deref()),
         bool_json(capability.has_cap_sys_admin),
         bool_json(capability.has_cap_sys_module),
         bool_json(capability.has_cap_sys_ptrace),
-        bool_json(capability.has_cap_net_admin)
+        bool_json(capability.has_cap_net_admin),
+        bool_json(capability.has_cap_bpf),
+        bool_json(capability.has_cap_dac_read_search)
     )
 }
 
@@ -772,11 +866,16 @@ fn security_json(security: &SecurityProfile) -> String {
 
 fn mount_risk_json(mounts: &MountRisk) -> String {
     format!(
-        "{{\"host_root_mounted\":{},\"docker_socket_mounted\":{},\"proc_mounted_rw\":{},\"sys_mounted_rw\":{},\"suspicious_mounts\":{}}}",
+        "{{\"host_root_mounted\":{},\"docker_socket_mounted\":{},\"proc_mounted_rw\":{},\"sys_mounted_rw\":{},\"proc_sys_writable\":{},\"sysrq_trigger_writable\":{},\"proc_entry_rebound\":{},\"pty_outside_dev\":{},\"cgroup_v1_writable\":{},\"suspicious_mounts\":{}}}",
         bool_json(mounts.host_root_mounted),
         bool_json(mounts.docker_socket_mounted),
         bool_json(mounts.proc_mounted_rw),
         bool_json(mounts.sys_mounted_rw),
+        bool_json(mounts.proc_sys_writable),
+        bool_json(mounts.sysrq_trigger_writable),
+        bool_json(mounts.proc_entry_rebound),
+        bool_json(mounts.pty_outside_dev),
+        bool_json(mounts.cgroup_v1_writable),
         string_array(&mounts.suspicious_mounts, 0)
     )
 }
@@ -843,6 +942,12 @@ fn option_bool(value: Option<bool>) -> String {
 }
 
 fn option_u32(value: Option<u32>) -> String {
+    value
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "null".to_string())
+}
+
+fn option_u8(value: Option<u8>) -> String {
     value
         .map(|value| value.to_string())
         .unwrap_or_else(|| "null".to_string())
@@ -976,6 +1081,43 @@ mod tests {
         assert!(json.contains("\"max_events\": 10"));
         assert!(json.contains("\"sequence_tracking_ready\": true"));
         assert!(json.contains("tracepoint/syscalls/sys_enter_socket"));
+    }
+
+    #[test]
+    fn serializes_attack_mapping_on_sequence_findings() {
+        let finding = SequenceFinding {
+            severity: crate::risk::RiskLevel::High,
+            pid: 42,
+            container_id: None,
+            first_timestamp_ns: 1,
+            last_timestamp_ns: 2,
+            event_types: Vec::new(),
+            reason: "reason".to_string(),
+            mapping: Mapping::new(crate::mapping::INDICATOR_BLOCKING, Some("5.22")),
+        };
+
+        let line = sequence_finding_to_jsonl(&finding);
+
+        assert!(line.contains("\"mitre_attack\":\"T1562.006\""));
+        assert!(line.contains("\"cis\":\"CIS Docker Benchmark v1.6.0 5.22\""));
+    }
+
+    #[test]
+    fn serializes_risk_findings_with_null_mapping_for_info() {
+        let mut assessment = crate::risk::RiskAssessment::new();
+        assessment.add(
+            crate::risk::RiskLevel::High,
+            "mapped",
+            Mapping::new(crate::mapping::ESCAPE_TO_HOST, Some("5.5")),
+        );
+        assessment.add_info("informational");
+
+        let json = compact_json(&risk_findings_json(&assessment.findings, 0));
+
+        assert_eq!(
+            json,
+            "[{\"severity\":\"high\",\"message\":\"mapped\",\"mitre_attack\":\"T1611\",\"cis\":\"CIS Docker Benchmark v1.6.0 5.5\"},{\"severity\":\"low\",\"message\":\"informational\",\"mitre_attack\":null,\"cis\":null}]"
+        );
     }
 
     #[test]

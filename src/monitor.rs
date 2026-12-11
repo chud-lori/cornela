@@ -8,6 +8,21 @@ use std::time::{Duration, Instant};
 use crate::container;
 use crate::event::{EventType, RuntimeEvent, SequenceFinding, SequenceTracker};
 
+// Indexed by the path code that sensitive_path_code in bpf/monitor.bpf.c assigns.
+const SENSITIVE_PROC_PATHS: [&str; 10] = [
+    "unknown",
+    "/proc/sys/kernel/core_pattern",
+    "/proc/sys/kernel/modprobe",
+    "/proc/sysrq-trigger",
+    "/proc/kcore",
+    "/proc/keys",
+    "/proc/timer_list",
+    "/proc/sched_debug",
+    "/proc/latency_stats",
+    "/proc/timer_stats",
+];
+const PROC_WRITE_FAILED: u32 = 0x100;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitorStatus {
     pub operating_system: String,
@@ -111,6 +126,11 @@ pub fn planned_probes() -> Vec<String> {
         "tracepoint/syscalls/sys_enter_keyctl",
         "tracepoint/syscalls/sys_enter_add_key",
         "tracepoint/syscalls/sys_enter_request_key",
+        "tracepoint/syscalls/sys_enter_openat",
+        "tracepoint/syscalls/sys_exit_openat",
+        "tracepoint/syscalls/sys_enter_open",
+        "tracepoint/syscalls/sys_exit_open",
+        "tracepoint/syscalls/sys_enter_io_uring_setup",
     ]
     .iter()
     .map(|probe| (*probe).to_string())
@@ -269,6 +289,42 @@ fn run_loader(options: &MonitorOptions) -> Result<MonitorRun, String> {
         "sys_enter_request_key",
         &mut skipped_probes,
     );
+    attach_optional_tracepoint(
+        &mut bpf,
+        "trace_openat",
+        "syscalls",
+        "sys_enter_openat",
+        &mut skipped_probes,
+    );
+    attach_optional_tracepoint(
+        &mut bpf,
+        "trace_openat_exit",
+        "syscalls",
+        "sys_exit_openat",
+        &mut skipped_probes,
+    );
+    // open(2) only exists on some architectures, x86_64 among them.
+    attach_optional_tracepoint(
+        &mut bpf,
+        "trace_open",
+        "syscalls",
+        "sys_enter_open",
+        &mut skipped_probes,
+    );
+    attach_optional_tracepoint(
+        &mut bpf,
+        "trace_open_exit",
+        "syscalls",
+        "sys_exit_open",
+        &mut skipped_probes,
+    );
+    attach_optional_tracepoint(
+        &mut bpf,
+        "trace_io_uring_setup",
+        "syscalls",
+        "sys_enter_io_uring_setup",
+        &mut skipped_probes,
+    );
     // Cleanup probe: removes exited tgids from af_alg_tgids so the BPF map
     // stays bounded over long monitor runs. Treated as optional so an old
     // kernel without sched_process_exit just leaks map entries until the
@@ -326,7 +382,13 @@ fn run_loader(options: &MonitorOptions) -> Result<MonitorRun, String> {
                 if options.jsonl && emit_event {
                     println!("{}", crate::json::runtime_event_to_jsonl(&event));
                 }
-                let new_findings = tracker.observe(&event);
+                let mut new_findings = tracker.observe(&event);
+                if matches!(event.event_type, EventType::ProcessExec)
+                    && event.container_id.is_some()
+                {
+                    let leaks = container::host_mount_leaks(event.pid);
+                    new_findings.extend(tracker.observe_host_mount_leaks(&event, &leaks));
+                }
                 if options.jsonl {
                     for finding in &new_findings {
                         println!("{}", crate::json::sequence_finding_to_jsonl(finding));
@@ -456,7 +518,10 @@ fn should_emit_event(event: &RuntimeEvent, filter: EventFilter) -> bool {
             | EventType::BpfAttempt
             | EventType::CapabilityChange
             | EventType::ModuleLoad
-            | EventType::KeyringAccess => true,
+            | EventType::KeyringAccess
+            | EventType::SensitiveProcWrite
+            | EventType::IoUringSetup => true,
+            EventType::ShortSplice => false,
             EventType::PrivilegeTransition => event.detail.contains("target_uid=0"),
             EventType::GroupTransition => event.detail.contains("target_gid=0"),
             EventType::ProcessExec => {
@@ -637,6 +702,9 @@ impl RawBpfEvent {
             9 => EventType::CapabilityChange,
             10 => EventType::ModuleLoad,
             11 => EventType::KeyringAccess,
+            12 => EventType::SensitiveProcWrite,
+            13 => EventType::IoUringSetup,
+            14 => EventType::ShortSplice,
             _ => EventType::ProcessExec,
         };
         let syscall = match event_type {
@@ -651,6 +719,9 @@ impl RawBpfEvent {
             EventType::CapabilityChange => Some("capset".to_string()),
             EventType::ModuleLoad => Some("module".to_string()),
             EventType::KeyringAccess => Some("keyring".to_string()),
+            EventType::SensitiveProcWrite => Some("open".to_string()),
+            EventType::IoUringSetup => Some("io_uring_setup".to_string()),
+            EventType::ShortSplice => Some("splice".to_string()),
         };
         let detail = match event_type {
             EventType::AfAlgSocket => format!("family={}", self.syscall_arg0),
@@ -664,6 +735,9 @@ impl RawBpfEvent {
             EventType::CapabilityChange => "capset called".to_string(),
             EventType::ModuleLoad => "kernel module syscall called".to_string(),
             EventType::KeyringAccess => format!("keyring operation={}", self.syscall_arg0),
+            EventType::SensitiveProcWrite => sensitive_proc_write_detail(self.syscall_arg0),
+            EventType::IoUringSetup => format!("io_uring entries={}", self.syscall_arg0),
+            EventType::ShortSplice => format!("splice length={}", self.syscall_arg0),
         };
 
         RuntimeEvent {
@@ -685,6 +759,17 @@ impl RawBpfEvent {
             timestamp_ns: self.timestamp_ns,
         }
     }
+}
+
+fn sensitive_proc_write_detail(syscall_arg0: u32) -> String {
+    let code = (syscall_arg0 & 0xff) as usize;
+    let path = SENSITIVE_PROC_PATHS.get(code).copied().unwrap_or("unknown");
+    let result = if syscall_arg0 & PROC_WRITE_FAILED != 0 {
+        "failed"
+    } else {
+        "opened"
+    };
+    format!("path={path} result={result}")
 }
 
 #[allow(dead_code)]
@@ -781,6 +866,56 @@ mod tests {
         assert_eq!(raw(7).into_runtime_event().severity, RiskLevel::Medium);
         assert_eq!(raw(8).into_runtime_event().severity, RiskLevel::High);
         assert_eq!(raw(10).into_runtime_event().severity, RiskLevel::High);
+    }
+
+    #[test]
+    fn decodes_sensitive_proc_write_codes() {
+        let raw = |syscall_arg0| RawBpfEvent {
+            timestamp_ns: 1,
+            event_type: 12,
+            pid: 42,
+            uid: 0,
+            gid: 0,
+            syscall_arg0,
+            comm: [0_u8; 16],
+        };
+
+        let opened = raw(1).into_runtime_event();
+        let failed = raw(PROC_WRITE_FAILED | 3).into_runtime_event();
+
+        assert_eq!(opened.event_type, EventType::SensitiveProcWrite);
+        assert_eq!(
+            opened.detail,
+            "path=/proc/sys/kernel/core_pattern result=opened"
+        );
+        assert_eq!(failed.detail, "path=/proc/sysrq-trigger result=failed");
+        assert_eq!(
+            raw(200).into_runtime_event().detail,
+            "path=unknown result=opened"
+        );
+    }
+
+    #[test]
+    fn decodes_io_uring_and_short_splice_events() {
+        let raw = |event_type, syscall_arg0| RawBpfEvent {
+            timestamp_ns: 1,
+            event_type,
+            pid: 42,
+            uid: 1000,
+            gid: 1000,
+            syscall_arg0,
+            comm: [0_u8; 16],
+        };
+
+        let ring = raw(13, 8).into_runtime_event();
+        let splice = raw(14, 1).into_runtime_event();
+
+        assert_eq!(ring.event_type, EventType::IoUringSetup);
+        assert_eq!(ring.detail, "io_uring entries=8");
+        assert_eq!(splice.event_type, EventType::ShortSplice);
+        assert_eq!(splice.detail, "splice length=1");
+        assert!(!should_emit_event(&splice, EventFilter::Interesting));
+        assert!(should_emit_event(&ring, EventFilter::Interesting));
     }
 
     #[test]

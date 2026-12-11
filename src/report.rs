@@ -528,9 +528,14 @@ mod tests {
             apparmor_enabled: false,
             selinux_enabled: false,
             user_namespaces_enabled: None,
+            unprivileged_userns_allowed: None,
+            unprivileged_bpf_disabled: None,
+            io_uring_disabled: None,
+            runc_version: None,
             runtimes: Vec::new(),
             risk: RiskLevel::Medium,
             reasons: vec!["unsupported platform".to_string()],
+            findings: Vec::new(),
         };
 
         let report = build_report(host, Vec::new());
@@ -569,8 +574,10 @@ mod tests {
             security: Default::default(),
             mounts: Default::default(),
             runtime_config: Default::default(),
+            host_mount_leaks: Vec::new(),
             risk: RiskLevel::Low,
             reasons: Vec::new(),
+            findings: Vec::new(),
         }
     }
 }

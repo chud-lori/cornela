@@ -1,5 +1,9 @@
 use std::collections::HashMap;
 
+use crate::mapping::{
+    Mapping, ABUSE_ELEVATION_CONTROL, ESCAPE_TO_HOST, EXPLOIT_FOR_PRIVILEGE, INDICATOR_BLOCKING,
+    KERNEL_MODULES,
+};
 use crate::risk::RiskLevel;
 
 #[allow(dead_code)]
@@ -22,6 +26,9 @@ pub enum EventType {
     CapabilityChange,
     ModuleLoad,
     KeyringAccess,
+    SensitiveProcWrite,
+    IoUringSetup,
+    ShortSplice,
 }
 
 impl EventType {
@@ -38,19 +45,28 @@ impl EventType {
             Self::CapabilityChange => "capability_change",
             Self::ModuleLoad => "module_load",
             Self::KeyringAccess => "keyring_access",
+            Self::SensitiveProcWrite => "sensitive_proc_write",
+            Self::IoUringSetup => "io_uring_setup",
+            Self::ShortSplice => "short_splice",
         }
     }
 
     // Risk of the lone syscall; correlated verdicts live on SequenceFinding.
     pub fn severity(&self) -> RiskLevel {
         match self {
-            Self::ProcessExec | Self::GroupTransition | Self::AfAlgSocket => RiskLevel::Low,
+            Self::ProcessExec | Self::GroupTransition | Self::AfAlgSocket | Self::ShortSplice => {
+                RiskLevel::Low
+            }
             Self::Splice
             | Self::PrivilegeTransition
             | Self::NamespaceChange
             | Self::MountAttempt
-            | Self::KeyringAccess => RiskLevel::Medium,
-            Self::BpfAttempt | Self::CapabilityChange | Self::ModuleLoad => RiskLevel::High,
+            | Self::KeyringAccess
+            | Self::IoUringSetup => RiskLevel::Medium,
+            Self::BpfAttempt
+            | Self::CapabilityChange
+            | Self::ModuleLoad
+            | Self::SensitiveProcWrite => RiskLevel::High,
         }
     }
 }
@@ -115,6 +131,7 @@ pub struct SequenceFinding {
     pub last_timestamp_ns: u64,
     pub event_types: Vec<EventType>,
     pub reason: String,
+    pub mapping: Mapping,
 }
 
 #[derive(Debug, Clone)]
@@ -135,6 +152,7 @@ struct SequenceState {
     saw_uid_transition_to_root: Option<u64>,
     saw_namespace_change: Option<u64>,
     saw_mount_attempt: Option<u64>,
+    saw_short_splice: Option<u64>,
     reported_copy_fail_pair: bool,
     reported_copy_fail_critical: bool,
     reported_namespace_mount: bool,
@@ -142,6 +160,11 @@ struct SequenceState {
     reported_module_load: bool,
     reported_capability_change: bool,
     reported_keyring_access: bool,
+    reported_proc_write_opened: bool,
+    reported_proc_write_failed: bool,
+    reported_io_uring_setup: bool,
+    reported_dirty_pipe: bool,
+    reported_host_mount_leak: bool,
 }
 
 impl SequenceTracker {
@@ -175,6 +198,10 @@ impl SequenceTracker {
             self.events_since_expiry = 0;
         }
 
+        let parent_short_splice = event
+            .ppid
+            .and_then(|ppid| self.states.get(&(ppid, event.container_id.clone())))
+            .and_then(|parent| parent.saw_short_splice);
         let key = (event.pid, event.container_id.clone());
         let state = self
             .states
@@ -192,12 +219,45 @@ impl SequenceTracker {
         if let Some(finding) = namespace_mount_finding(state, self.window_ns) {
             findings.push(finding);
         }
+        if let Some(finding) = dirty_pipe_finding(state, parent_short_splice, self.window_ns) {
+            findings.push(finding);
+        }
         let origin = event_origin(event, self.host_mount_namespace.as_deref());
         if let Some(finding) = immediate_high_signal_finding(state, event, origin) {
             findings.push(finding);
         }
 
         findings
+    }
+
+    // Called on container exec with the directories /proc shows outside the process mount table.
+    #[allow(dead_code)]
+    pub fn observe_host_mount_leaks(
+        &mut self,
+        event: &RuntimeEvent,
+        leaks: &[String],
+    ) -> Option<SequenceFinding> {
+        event.container_id.as_ref()?;
+        let leak = leaks.first()?;
+        let state = self
+            .states
+            .entry((event.pid, event.container_id.clone()))
+            .or_insert_with(|| SequenceState::new(event.pid, event.container_id.clone()));
+        if state.reported_host_mount_leak {
+            return None;
+        }
+        state.reported_host_mount_leak = true;
+
+        Some(SequenceFinding {
+            severity: RiskLevel::High,
+            pid: state.pid,
+            container_id: state.container_id.clone(),
+            first_timestamp_ns: event.timestamp_ns,
+            last_timestamp_ns: event.timestamp_ns,
+            event_types: vec![EventType::ProcessExec],
+            reason: format!("process started inside a container holding a directory outside its mount namespace, the CVE-2024-21626 (Leaky Vessels) shape: {leak}"),
+            mapping: Mapping::new(ESCAPE_TO_HOST, None),
+        })
     }
 
     #[allow(dead_code)]
@@ -211,6 +271,7 @@ impl SequenceTracker {
                 state.saw_uid_transition_to_root,
                 state.saw_namespace_change,
                 state.saw_mount_attempt,
+                state.saw_short_splice,
             ]
             .into_iter()
             .flatten()
@@ -232,6 +293,7 @@ impl SequenceState {
             saw_uid_transition_to_root: None,
             saw_namespace_change: None,
             saw_mount_attempt: None,
+            saw_short_splice: None,
             reported_copy_fail_pair: false,
             reported_copy_fail_critical: false,
             reported_namespace_mount: false,
@@ -239,6 +301,11 @@ impl SequenceState {
             reported_module_load: false,
             reported_capability_change: false,
             reported_keyring_access: false,
+            reported_proc_write_opened: false,
+            reported_proc_write_failed: false,
+            reported_io_uring_setup: false,
+            reported_dirty_pipe: false,
+            reported_host_mount_leak: false,
         }
     }
 }
@@ -262,6 +329,7 @@ fn apply_event(state: &mut SequenceState, event: &RuntimeEvent) {
         }
         EventType::NamespaceChange => state.saw_namespace_change = Some(event.timestamp_ns),
         EventType::MountAttempt => state.saw_mount_attempt = Some(event.timestamp_ns),
+        EventType::ShortSplice => state.saw_short_splice = Some(event.timestamp_ns),
         EventType::GroupTransition => {}
         _ => {}
     }
@@ -294,6 +362,7 @@ fn copy_fail_pair_finding(state: &mut SequenceState, window_ns: u64) -> Option<S
         event_types: vec![EventType::AfAlgSocket, EventType::Splice],
         reason: "process reached the Copy Fail syscall shape (AF_ALG and splice) within the correlation window; exploitation not confirmed"
             .to_string(),
+        mapping: Mapping::new(EXPLOIT_FOR_PRIVILEGE, None),
     })
 }
 
@@ -331,6 +400,7 @@ fn copy_fail_critical_finding(
         ],
         reason: "process used AF_ALG and splice before a UID transition to root within the correlation window"
             .to_string(),
+        mapping: Mapping::new(EXPLOIT_FOR_PRIVILEGE, None),
     })
 }
 
@@ -359,6 +429,39 @@ fn namespace_mount_finding(state: &mut SequenceState, window_ns: u64) -> Option<
         last_timestamp_ns: last,
         event_types: vec![EventType::NamespaceChange, EventType::MountAttempt],
         reason: "process changed namespace context and attempted mount-related activity within the correlation window".to_string(),
+        mapping: Mapping::new(ESCAPE_TO_HOST, None),
+    })
+}
+
+// The short splice may come from the process itself or from the parent that launched the setuid binary.
+#[allow(dead_code)]
+fn dirty_pipe_finding(
+    state: &mut SequenceState,
+    parent_short_splice: Option<u64>,
+    window_ns: u64,
+) -> Option<SequenceFinding> {
+    if state.reported_dirty_pipe {
+        return None;
+    }
+
+    let transition = state.saw_uid_transition_to_root?;
+    let splice = [state.saw_short_splice, parent_short_splice]
+        .into_iter()
+        .flatten()
+        .filter(|splice| *splice <= transition && transition - splice <= window_ns)
+        .max()?;
+
+    state.reported_dirty_pipe = true;
+
+    Some(SequenceFinding {
+        severity: RiskLevel::High,
+        pid: state.pid,
+        container_id: state.container_id.clone(),
+        first_timestamp_ns: splice,
+        last_timestamp_ns: transition,
+        event_types: vec![EventType::ShortSplice, EventType::PrivilegeTransition],
+        reason: "process made a sub-page splice before a UID transition to root within the correlation window, the Dirty Pipe (CVE-2022-0847) shape; exploitation not confirmed".to_string(),
+        mapping: Mapping::new(EXPLOIT_FOR_PRIVILEGE, None),
     })
 }
 
@@ -377,6 +480,77 @@ fn event_origin(event: &RuntimeEvent, host_mount_namespace: Option<&str>) -> Eve
     match (event.mount_namespace.as_deref(), host_mount_namespace) {
         (Some(event_ns), Some(host_ns)) if event_ns == host_ns => EventOrigin::Host,
         _ => EventOrigin::Unresolved,
+    }
+}
+
+fn origin_subject(origin: EventOrigin) -> &'static str {
+    match origin {
+        EventOrigin::Container => "process inside a container",
+        EventOrigin::Unresolved => "process outside any container",
+        EventOrigin::Host => "host process",
+    }
+}
+
+// Kernel control files outrank masked paths, which reach the host only through CVE-2025-31133.
+fn sensitive_proc_write_finding(origin: EventOrigin, detail: &str) -> (RiskLevel, String) {
+    let path = detail
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix("path="))
+        .unwrap_or("a sensitive procfs path");
+    let opened = detail.ends_with("result=opened");
+    let control = path.starts_with("/proc/sys/") || path == "/proc/sysrq-trigger";
+    let subject = origin_subject(origin);
+
+    if origin == EventOrigin::Host {
+        let action = if opened { "opened" } else { "failed to open" };
+        return (
+            RiskLevel::Low,
+            format!(
+                "{subject} {action} {path} for writing; informational without container origin"
+            ),
+        );
+    }
+    if !opened {
+        return (
+            RiskLevel::Medium,
+            format!("{subject} tried to open {path} for writing and the open failed"),
+        );
+    }
+    let unresolved = origin == EventOrigin::Unresolved;
+    match (control, unresolved) {
+        (true, false) => (
+            RiskLevel::Critical,
+            format!("{subject} opened host kernel control file {path} for writing"),
+        ),
+        (true, true) => (
+            RiskLevel::High,
+            format!("{subject} opened host kernel control file {path} for writing; host origin not confirmed"),
+        ),
+        (false, false) => (
+            RiskLevel::High,
+            format!("{subject} opened masked path {path} for writing; on runc affected by CVE-2025-31133 this reaches a host kernel file"),
+        ),
+        (false, true) => (
+            RiskLevel::Medium,
+            format!("{subject} opened masked path {path} for writing; host origin not confirmed"),
+        ),
+    }
+}
+
+fn io_uring_finding(origin: EventOrigin) -> (RiskLevel, String) {
+    match origin {
+        EventOrigin::Container => (
+            RiskLevel::High,
+            "process inside a container called io_uring_setup and seccomp did not block it; ring submissions bypass syscall tracepoints".to_string(),
+        ),
+        EventOrigin::Unresolved => (
+            RiskLevel::Medium,
+            "process outside any container called io_uring_setup; host origin not confirmed".to_string(),
+        ),
+        EventOrigin::Host => (
+            RiskLevel::Low,
+            "host process called io_uring_setup; informational without container origin".to_string(),
+        ),
     }
 }
 
@@ -403,27 +577,61 @@ fn immediate_high_signal_finding(
     event: &RuntimeEvent,
     origin: EventOrigin,
 ) -> Option<SequenceFinding> {
-    let (severity, reason) = match event.event_type {
+    let ((severity, reason), mapping) = match event.event_type {
         EventType::BpfAttempt if !state.reported_bpf_attempt => {
             state.reported_bpf_attempt = true;
-            kernel_extension_finding(origin, "to use the bpf syscall")
+            (
+                kernel_extension_finding(origin, "to use the bpf syscall"),
+                Mapping::new(ESCAPE_TO_HOST, None),
+            )
         }
         EventType::ModuleLoad if !state.reported_module_load => {
             state.reported_module_load = true;
-            kernel_extension_finding(origin, "kernel module load or unload activity")
+            (
+                kernel_extension_finding(origin, "kernel module load or unload activity"),
+                Mapping::new(KERNEL_MODULES, None),
+            )
         }
         EventType::CapabilityChange if !state.reported_capability_change => {
             state.reported_capability_change = true;
             (
-                RiskLevel::High,
-                "process attempted to change Linux capability sets".to_string(),
+                (
+                    RiskLevel::High,
+                    "process attempted to change Linux capability sets".to_string(),
+                ),
+                Mapping::new(ABUSE_ELEVATION_CONTROL, None),
             )
         }
         EventType::KeyringAccess if !state.reported_keyring_access => {
             state.reported_keyring_access = true;
             (
-                RiskLevel::Medium,
-                "process used Linux keyring syscalls".to_string(),
+                (
+                    RiskLevel::Medium,
+                    "process used Linux keyring syscalls".to_string(),
+                ),
+                Mapping::new(EXPLOIT_FOR_PRIVILEGE, None),
+            )
+        }
+        EventType::SensitiveProcWrite => {
+            let reported = if event.detail.ends_with("result=opened") {
+                &mut state.reported_proc_write_opened
+            } else {
+                &mut state.reported_proc_write_failed
+            };
+            if *reported {
+                return None;
+            }
+            *reported = true;
+            (
+                sensitive_proc_write_finding(origin, &event.detail),
+                Mapping::new(ESCAPE_TO_HOST, None),
+            )
+        }
+        EventType::IoUringSetup if !state.reported_io_uring_setup => {
+            state.reported_io_uring_setup = true;
+            (
+                io_uring_finding(origin),
+                Mapping::new(INDICATOR_BLOCKING, Some("5.22")),
             )
         }
         _ => return None,
@@ -437,6 +645,7 @@ fn immediate_high_signal_finding(
         last_timestamp_ns: event.timestamp_ns,
         event_types: vec![event.event_type.clone()],
         reason,
+        mapping,
     })
 }
 
@@ -490,6 +699,12 @@ mod tests {
         assert_eq!(EventType::GroupTransition.as_str(), "group_transition");
         assert_eq!(EventType::BpfAttempt.as_str(), "bpf_attempt");
         assert_eq!(EventType::ModuleLoad.as_str(), "module_load");
+        assert_eq!(
+            EventType::SensitiveProcWrite.as_str(),
+            "sensitive_proc_write"
+        );
+        assert_eq!(EventType::IoUringSetup.as_str(), "io_uring_setup");
+        assert_eq!(EventType::ShortSplice.as_str(), "short_splice");
     }
 
     #[test]
@@ -749,6 +964,228 @@ mod tests {
         assert_eq!(other_findings[0].severity, RiskLevel::High);
     }
 
+    fn origin_tracker() -> SequenceTracker {
+        SequenceTracker::new(50).with_host_mount_namespace(Some("mnt:[1]".into()))
+    }
+
+    fn proc_write(path: &str, result: &str, container: bool) -> RuntimeEvent {
+        let mut event = RuntimeEvent::suspicious_syscall(
+            EventType::SensitiveProcWrite,
+            42,
+            "sh".to_string(),
+            "openat".to_string(),
+            format!("path={path} result={result}"),
+            100,
+        );
+        if container {
+            event.container_id = Some("abc123".to_string());
+            event.mount_namespace = Some("mnt:[2]".to_string());
+        } else {
+            event.mount_namespace = Some("mnt:[1]".to_string());
+        }
+        event
+    }
+
+    #[test]
+    fn container_opening_core_pattern_for_write_is_critical() {
+        let mut tracker = origin_tracker();
+
+        let findings =
+            tracker.observe(&proc_write("/proc/sys/kernel/core_pattern", "opened", true));
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, RiskLevel::Critical);
+        assert!(findings[0].reason.contains("/proc/sys/kernel/core_pattern"));
+        assert_eq!(findings[0].mapping.mitre, ESCAPE_TO_HOST);
+    }
+
+    #[test]
+    fn container_writing_a_masked_path_names_the_runc_cve() {
+        let mut tracker = origin_tracker();
+
+        let findings = tracker.observe(&proc_write("/proc/kcore", "opened", true));
+
+        assert_eq!(findings[0].severity, RiskLevel::High);
+        assert!(findings[0].reason.contains("CVE-2025-31133"));
+    }
+
+    #[test]
+    fn failed_sensitive_open_is_medium_and_reported_separately() {
+        let mut tracker = origin_tracker();
+
+        let failed = tracker.observe(&proc_write("/proc/sysrq-trigger", "failed", true));
+        let repeat = tracker.observe(&proc_write("/proc/sysrq-trigger", "failed", true));
+        let opened = tracker.observe(&proc_write("/proc/sysrq-trigger", "opened", true));
+
+        assert_eq!(failed[0].severity, RiskLevel::Medium);
+        assert!(repeat.is_empty());
+        assert_eq!(opened[0].severity, RiskLevel::Critical);
+    }
+
+    #[test]
+    fn host_core_pattern_write_is_informational() {
+        let mut tracker = origin_tracker();
+
+        let findings = tracker.observe(&proc_write(
+            "/proc/sys/kernel/core_pattern",
+            "opened",
+            false,
+        ));
+
+        assert_eq!(findings[0].severity, RiskLevel::Low);
+        assert!(findings[0].reason.contains("informational"));
+
+        let failed = tracker.observe(&proc_write("/proc/sysrq-trigger", "failed", false));
+        assert!(failed[0]
+            .reason
+            .starts_with("host process failed to open /proc/sysrq-trigger"));
+    }
+
+    #[test]
+    fn container_io_uring_setup_is_high_and_mapped_to_seccomp() {
+        let mut tracker = origin_tracker();
+        let mut container = kernel_extension_event(EventType::IoUringSetup, "io_uring_setup");
+        container.container_id = Some("abc123".to_string());
+        let mut host = kernel_extension_event(EventType::IoUringSetup, "io_uring_setup");
+        host.pid = 43;
+        host.mount_namespace = Some("mnt:[1]".to_string());
+
+        let container_findings = tracker.observe(&container);
+        let host_findings = tracker.observe(&host);
+
+        assert_eq!(container_findings[0].severity, RiskLevel::High);
+        assert_eq!(
+            container_findings[0].mapping,
+            Mapping::new(INDICATOR_BLOCKING, Some("5.22"))
+        );
+        assert_eq!(host_findings[0].severity, RiskLevel::Low);
+        assert!(tracker.observe(&container).is_empty());
+    }
+
+    fn short_splice(pid: u32, timestamp_ns: u64) -> RuntimeEvent {
+        let mut event = RuntimeEvent::suspicious_syscall(
+            EventType::ShortSplice,
+            pid,
+            "exploit".to_string(),
+            "splice".to_string(),
+            "splice length=1".to_string(),
+            timestamp_ns,
+        );
+        event.uid = Some(1000);
+        event
+    }
+
+    fn root_transition(pid: u32, uid: u32, timestamp_ns: u64) -> RuntimeEvent {
+        let mut event = RuntimeEvent::suspicious_syscall(
+            EventType::PrivilegeTransition,
+            pid,
+            "su".to_string(),
+            "setuid".to_string(),
+            "target_uid=0".to_string(),
+            timestamp_ns,
+        );
+        event.uid = Some(uid);
+        event
+    }
+
+    #[test]
+    fn short_splice_before_root_transition_is_dirty_pipe_shape() {
+        let mut tracker = SequenceTracker::new(50);
+
+        assert!(tracker.observe(&short_splice(42, 100)).is_empty());
+        let findings = tracker.observe(&root_transition(42, 1000, 120));
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, RiskLevel::High);
+        assert!(findings[0].reason.contains("CVE-2022-0847"));
+        assert_eq!(findings[0].mapping.mitre, EXPLOIT_FOR_PRIVILEGE);
+    }
+
+    #[test]
+    fn dirty_pipe_shape_follows_splice_into_setuid_child() {
+        let mut tracker = SequenceTracker::new(50);
+        let mut child = root_transition(43, 1000, 120);
+        child.ppid = Some(42);
+
+        tracker.observe(&short_splice(42, 100));
+        let findings = tracker.observe(&child);
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].pid, 43);
+    }
+
+    #[test]
+    fn dirty_pipe_shape_ignores_root_callers_late_splices_and_stale_splices() {
+        let mut already_root = SequenceTracker::new(50);
+        already_root.observe(&short_splice(42, 100));
+        assert!(already_root
+            .observe(&root_transition(42, 0, 120))
+            .is_empty());
+
+        let mut splice_after = SequenceTracker::new(50);
+        splice_after.observe(&root_transition(42, 1000, 100));
+        assert!(splice_after.observe(&short_splice(42, 120)).is_empty());
+
+        let mut stale = SequenceTracker::new(10);
+        stale.observe(&short_splice(42, 100));
+        assert!(stale.observe(&root_transition(42, 1000, 200)).is_empty());
+    }
+
+    #[test]
+    fn container_exec_with_foreign_directory_is_leaky_vessels_shape() {
+        let mut tracker = SequenceTracker::new(50);
+        let mut exec = RuntimeEvent::suspicious_syscall(
+            EventType::ProcessExec,
+            42,
+            "sh".to_string(),
+            "exec".to_string(),
+            "process exec".to_string(),
+            100,
+        );
+        let leaks = vec!["cwd is on mount 7, outside the process mount namespace".to_string()];
+
+        assert!(tracker.observe_host_mount_leaks(&exec, &leaks).is_none());
+        exec.container_id = Some("abc123".to_string());
+        assert!(tracker.observe_host_mount_leaks(&exec, &[]).is_none());
+        let finding = tracker.observe_host_mount_leaks(&exec, &leaks).unwrap();
+
+        assert_eq!(finding.severity, RiskLevel::High);
+        assert!(finding.reason.contains("CVE-2024-21626"));
+        assert!(finding.reason.contains("cwd is on mount 7"));
+        assert_eq!(finding.mapping.mitre, ESCAPE_TO_HOST);
+        assert!(tracker.observe_host_mount_leaks(&exec, &leaks).is_none());
+    }
+
+    #[test]
+    fn existing_findings_carry_attack_mappings() {
+        let mut tracker = SequenceTracker::new(50);
+        let mut module = kernel_extension_event(EventType::ModuleLoad, "module");
+        module.pid = 7;
+        let namespace = RuntimeEvent::suspicious_syscall(
+            EventType::NamespaceChange,
+            8,
+            "sh".to_string(),
+            "unshare".to_string(),
+            "namespace flags=0".to_string(),
+            100,
+        );
+        let mount = RuntimeEvent::suspicious_syscall(
+            EventType::MountAttempt,
+            8,
+            "sh".to_string(),
+            "mount".to_string(),
+            "mount flags=0".to_string(),
+            110,
+        );
+
+        let module_findings = tracker.observe(&module);
+        tracker.observe(&namespace);
+        let mount_findings = tracker.observe(&mount);
+
+        assert_eq!(module_findings[0].mapping.mitre, KERNEL_MODULES);
+        assert_eq!(mount_findings[0].mapping.mitre, ESCAPE_TO_HOST);
+    }
+
     #[test]
     fn event_severity_follows_event_type() {
         assert_eq!(EventType::ProcessExec.severity(), RiskLevel::Low);
@@ -757,5 +1194,8 @@ mod tests {
         assert_eq!(EventType::MountAttempt.severity(), RiskLevel::Medium);
         assert_eq!(EventType::BpfAttempt.severity(), RiskLevel::High);
         assert_eq!(EventType::ModuleLoad.severity(), RiskLevel::High);
+        assert_eq!(EventType::ShortSplice.severity(), RiskLevel::Low);
+        assert_eq!(EventType::IoUringSetup.severity(), RiskLevel::Medium);
+        assert_eq!(EventType::SensitiveProcWrite.severity(), RiskLevel::High);
     }
 }

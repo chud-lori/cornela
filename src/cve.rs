@@ -1,8 +1,11 @@
 use crate::audit::HostAudit;
 use crate::container::ContainerInfo;
-use crate::risk::{RiskAssessment, RiskLevel};
+use crate::mapping::{Mapping, EXPLOIT_FOR_PRIVILEGE};
+use crate::risk::{RiskAssessment, RiskFinding, RiskLevel};
 
 const COPY_FAIL_ID: &str = "CVE-2026-31431";
+
+const KERNEL_EXPOSURE: Mapping = Mapping::new(EXPLOIT_FOR_PRIVILEGE, Some("1.2.1"));
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CveScanResult {
@@ -13,6 +16,7 @@ pub struct CveScanResult {
     pub kernel_assessment: KernelAssessment,
     pub signals: Vec<CveSignal>,
     pub reasons: Vec<String>,
+    pub findings: Vec<RiskFinding>,
     pub recommendations: Vec<String>,
 }
 
@@ -91,6 +95,7 @@ fn scan_copy_fail(host: &HostAudit, containers: &[ContainerInfo]) -> CveScanResu
         assessment.add(
             RiskLevel::Medium,
             "CVE-2026-31431 can only be assessed on the Linux kernel host",
+            KERNEL_EXPOSURE,
         );
         recommendations.push(
             "Run this profile on the Linux host or VM that actually runs the containers."
@@ -105,6 +110,7 @@ fn scan_copy_fail(host: &HostAudit, containers: &[ContainerInfo]) -> CveScanResu
             kernel_assessment,
             signals,
             reasons: assessment.reasons(),
+            findings: assessment.findings,
             recommendations,
         };
     }
@@ -113,6 +119,7 @@ fn scan_copy_fail(host: &HostAudit, containers: &[ContainerInfo]) -> CveScanResu
         assessment.add(
             RiskLevel::High,
             "kernel version falls in the upstream affected range heuristic",
+            KERNEL_EXPOSURE,
         );
     } else if matches!(kernel_assessment.fixed_by_upstream_version, Some(true)) {
         assessment.add_info("kernel version appears fixed by upstream version heuristic");
@@ -120,6 +127,7 @@ fn scan_copy_fail(host: &HostAudit, containers: &[ContainerInfo]) -> CveScanResu
         assessment.add(
             RiskLevel::Medium,
             "kernel version could not be mapped to an upstream fixed range",
+            KERNEL_EXPOSURE,
         );
     }
 
@@ -130,7 +138,11 @@ fn scan_copy_fail(host: &HostAudit, containers: &[ContainerInfo]) -> CveScanResu
         "algif_aead module is loaded",
     );
     if host.algif_aead_loaded {
-        assessment.add(RiskLevel::High, "algif_aead module is currently loaded");
+        assessment.add(
+            RiskLevel::High,
+            "algif_aead module is currently loaded",
+            KERNEL_EXPOSURE,
+        );
     }
 
     push_signal(
@@ -143,6 +155,7 @@ fn scan_copy_fail(host: &HostAudit, containers: &[ContainerInfo]) -> CveScanResu
         assessment.add(
             RiskLevel::Medium,
             "kernel crypto API appears available to local processes",
+            KERNEL_EXPOSURE,
         );
     }
 
@@ -156,6 +169,7 @@ fn scan_copy_fail(host: &HostAudit, containers: &[ContainerInfo]) -> CveScanResu
         assessment.add(
             RiskLevel::Medium,
             "seccomp support was not detected, so AF_ALG filtering may be absent",
+            KERNEL_EXPOSURE,
         );
     }
 
@@ -170,6 +184,7 @@ fn scan_copy_fail(host: &HostAudit, containers: &[ContainerInfo]) -> CveScanResu
         assessment.add(
             RiskLevel::Medium,
             "containers share the host kernel, so local kernel LPE exposure can become container escape risk",
+            KERNEL_EXPOSURE,
         );
     }
 
@@ -210,6 +225,7 @@ fn scan_copy_fail(host: &HostAudit, containers: &[ContainerInfo]) -> CveScanResu
         kernel_assessment,
         signals,
         reasons: assessment.reasons(),
+        findings: assessment.findings,
         recommendations,
     }
 }
@@ -265,7 +281,7 @@ fn is_fixed_by_upstream_version(version: KernelVersion) -> bool {
     false
 }
 
-fn parse_kernel_version(version: &str) -> Option<KernelVersion> {
+pub(crate) fn parse_kernel_version(version: &str) -> Option<KernelVersion> {
     let release_candidate = version.contains("-rc");
     let numeric = version
         .split(|char: char| !(char.is_ascii_digit() || char == '.'))
