@@ -1071,12 +1071,15 @@ events emitted: 0</pre>
 
     <p class="note">
       The default filter also drops two kinds of noise that would otherwise pass:
-      anything whose <code>comm</code> is <code>cornela</code> itself, and
-      namespace, mount, capability, keyring, UID, and GID events coming from
-      <code>runc</code>, <code>containerd</code>, <code>dockerd</code>,
-      <code>containerd-shim</code>, or <code>docker-init</code>, which is what
-      normal container startup looks like. <code>--all-events</code> turns both
-      the filter and the suppression off.
+      events from Cornela's own process ID, and namespace, mount, capability,
+      keyring, UID, and GID events from a verified container runtime, which is
+      what normal container startup looks like. A runtime is verified by its
+      executable, not its name: a root-owned <code>runc</code>,
+      <code>containerd</code>, or <code>dockerd</code> binary running outside
+      any container cgroup in Cornela's mount namespace, or a
+      <code>runc</code> init child of one. A process that only names itself
+      after Cornela or a runtime is still reported. <code>--all-events</code>
+      turns both the filter and the suppression off.
     </p>
 
     <h3>Sequence findings</h3>
@@ -1088,14 +1091,14 @@ events emitted: 0</pre>
         </thead>
         <tbody>
           <tr>
-            <td class="risk" data-risk="high"><span class="risk-word">high</span></td>
-            <td class="wrap-cell"><code>af_alg_socket</code> and <code>splice</code> from one process inside the window.</td>
-            <td class="wrap-cell mono" style="white-space:normal">process used AF_ALG and splice within the Copy Fail correlation window</td>
+            <td class="risk" data-risk="medium"><span class="risk-word">medium</span></td>
+            <td class="wrap-cell"><code>af_alg_socket</code> and <code>splice</code> from one process inside the window. Any unprivileged process can produce this pair.</td>
+            <td class="wrap-cell mono" style="white-space:normal">process reached the Copy Fail syscall shape (AF_ALG and splice) within the correlation window; exploitation not confirmed</td>
           </tr>
           <tr>
             <td class="risk" data-risk="critical"><span class="risk-word">critical</span></td>
             <td class="wrap-cell">The pair above, plus a UID transition to root inside the same window.</td>
-            <td class="wrap-cell mono" style="white-space:normal">process used AF_ALG and splice before a UID transition to root within the Copy Fail correlation window</td>
+            <td class="wrap-cell mono" style="white-space:normal">process used AF_ALG and splice before a UID transition to root within the correlation window</td>
           </tr>
           <tr>
             <td class="risk" data-risk="high"><span class="risk-word">high</span></td>
@@ -1104,13 +1107,33 @@ events emitted: 0</pre>
           </tr>
           <tr>
             <td class="risk" data-risk="critical"><span class="risk-word">critical</span></td>
-            <td class="wrap-cell">A <code>bpf_attempt</code> event. Reported once per process.</td>
-            <td class="wrap-cell mono" style="white-space:normal">process attempted to use the bpf syscall</td>
+            <td class="wrap-cell">A <code>bpf_attempt</code> event from a process in a container cgroup. Reported once per process.</td>
+            <td class="wrap-cell mono" style="white-space:normal">process inside a container attempted to use the bpf syscall</td>
+          </tr>
+          <tr>
+            <td class="risk" data-risk="high"><span class="risk-word">high</span></td>
+            <td class="wrap-cell">A <code>bpf_attempt</code> event from outside any container when host origin cannot be confirmed. Reported once per process.</td>
+            <td class="wrap-cell mono" style="white-space:normal">process outside any container attempted to use the bpf syscall; host origin not confirmed</td>
+          </tr>
+          <tr>
+            <td class="risk" data-risk="low"><span class="risk-word">low</span></td>
+            <td class="wrap-cell">A <code>bpf_attempt</code> event from a host process in Cornela's own mount namespace. Reported once per process.</td>
+            <td class="wrap-cell mono" style="white-space:normal">host process attempted to use the bpf syscall; informational without container origin</td>
           </tr>
           <tr>
             <td class="risk" data-risk="critical"><span class="risk-word">critical</span></td>
-            <td class="wrap-cell">A <code>module_load</code> event. Reported once per process.</td>
-            <td class="wrap-cell mono" style="white-space:normal">process attempted kernel module load or unload activity</td>
+            <td class="wrap-cell">A <code>module_load</code> event from a process in a container cgroup. Reported once per process.</td>
+            <td class="wrap-cell mono" style="white-space:normal">process inside a container attempted kernel module load or unload activity</td>
+          </tr>
+          <tr>
+            <td class="risk" data-risk="high"><span class="risk-word">high</span></td>
+            <td class="wrap-cell">A <code>module_load</code> event from outside any container when host origin cannot be confirmed. Reported once per process.</td>
+            <td class="wrap-cell mono" style="white-space:normal">process outside any container attempted kernel module load or unload activity; host origin not confirmed</td>
+          </tr>
+          <tr>
+            <td class="risk" data-risk="low"><span class="risk-word">low</span></td>
+            <td class="wrap-cell">A <code>module_load</code> event from a host process in Cornela's own mount namespace. Reported once per process.</td>
+            <td class="wrap-cell mono" style="white-space:normal">host process attempted kernel module load or unload activity; informational without container origin</td>
           </tr>
           <tr>
             <td class="risk" data-risk="high"><span class="risk-word">high</span></td>
