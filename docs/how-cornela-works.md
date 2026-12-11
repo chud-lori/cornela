@@ -112,6 +112,8 @@ Cornela uses eBPF for live monitoring because many escape-risk signals happen at
 
 The eBPF program sends compact events to userspace through a ring buffer. Userspace then enriches the event with `/proc` metadata.
 
+The program is not CO-RE relocatable. It is compiled against a small hand-written `bpf/vmlinux.h` and reads syscall tracepoint arguments at offsets fixed at build time, so it does not need kernel BTF. It needs Linux 5.8 or newer for the ring buffer. See [Kernel Support](kernel-support.md) for the full matrix.
+
 ## Runtime Probes
 
 Cornela currently monitors these syscall families:
@@ -157,12 +159,13 @@ namespace change + mount attempt
 
 This is high because namespace and mount operations are common building blocks in container boundary manipulation.
 
+The window for these sequences is 30 seconds and is enforced in userspace (`DEFAULT_SEQUENCE_WINDOW_NS` in `src/event.rs`). The eBPF program has no time bound: after a process opens an AF_ALG socket, its `splice` calls are forwarded until the process exits.
+
 Some events are high-signal by themselves:
 
 - `bpf` syscall attempt
 - kernel module load/unload attempt
 - capability change attempt
-- opening Docker socket or selected kernel control paths
 
 These do not prove exploitation, but they are worth immediate review when seen from a container or untrusted process.
 
@@ -176,6 +179,8 @@ Newer detections follow the same pattern:
 Each finding carries a MITRE ATT&CK technique ID and, where one applies, a CIS Docker Benchmark v1.6.0 control. See [Detection Reference](detections.md) for every detection, its signal, its mapping, and what it cannot see.
 
 Host agents such as systemd and network or observability tooling call `bpf` and load modules routinely, so those two are critical only when the process sits in a container cgroup. A process outside any container whose host origin cannot be confirmed is high. A process confirmed to share Cornela's mount namespace on the host is low and informational.
+
+Cornela does not trace file opens, so access to the Docker socket or kernel control paths is not observed at runtime. Container discovery reports Docker socket mounts instead.
 
 ## Event Enrichment
 
