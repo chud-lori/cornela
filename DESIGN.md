@@ -148,7 +148,7 @@ Questions for the owner. These were not guessed.
    system stacks. Should the two faces be self-hosted in `docs/` instead, or are system
    stacks acceptable?
 3. **aarch64.** `scripts/install-release.sh:11-22` detects `aarch64`, but
-   `.github/workflows/release.yml:14` only builds on `ubuntu-latest` and
+   `.github/workflows/release.yml:13` only builds on `ubuntu-latest` and
    `scripts/package-release.sh:16` names the archive from the runner's `uname -m`, so only
    x86_64 archives are published. The page now says x86_64 only. Is an aarch64 release
    job planned, and should the page say so?
