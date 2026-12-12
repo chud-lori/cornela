@@ -192,7 +192,34 @@ Release files are published at:
 https://github.com/chud-lori/cornela/releases
 ```
 
-The installer verifies the published SHA-256 checksum before unpacking and refuses to install an archive that does not match.
+The installer verifies the published SHA-256 checksum and the release signature before unpacking, and refuses to install an archive that fails either check. The signature check uses `cosign` when it is installed, otherwise `gh attestation verify`. If neither is available, the installer stops; set `CORNELA_SKIP_SIGNATURE=1` to accept the checksum alone, for example to install a release published before signing was added.
+
+### Verify a Release
+
+Every release archive is signed in the release workflow with a keyless Sigstore certificate issued to `https://github.com/chud-lori/cornela/.github/workflows/release.yml@refs/tags/<tag>`. There is no long-lived key to distribute: that workflow identity, recorded in the public Rekor transparency log, is what you trust. Each release also carries a CycloneDX SBOM (`cornela.cdx.json`), a SLSA build provenance attestation, and an SBOM attestation bound to the archive.
+
+Set `tag` to the release you downloaded, then verify the archive's signature with `cosign`:
+
+```bash
+tag=v0.1.8-alpha
+archive="cornela-${tag#v}-x86_64-linux.tar.gz"
+cosign verify-blob \
+  --bundle "$archive.sigstore.json" \
+  --certificate-identity "https://github.com/chud-lori/cornela/.github/workflows/release.yml@refs/tags/$tag" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  "$archive"
+```
+
+Verify the build provenance and the SBOM attestation with the GitHub CLI:
+
+```bash
+gh attestation verify "$archive" --repo chud-lori/cornela \
+  --signer-workflow chud-lori/cornela/.github/workflows/release.yml
+gh attestation verify "$archive" --repo chud-lori/cornela \
+  --predicate-type https://cyclonedx.org/bom
+```
+
+See [SECURITY.md](SECURITY.md#verifying-releases) for how the SBOM file itself is verified and what each check proves.
 
 ## Quick Start
 

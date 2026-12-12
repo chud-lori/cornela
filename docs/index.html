@@ -558,7 +558,8 @@ Monitor output defaults to interesting AF_ALG, splice, root UID transition, and 
     <p class="lede">
       Installing from a published release needs no Rust, Cargo, Git, or source
       checkout. The installer refuses to unpack an archive whose SHA-256 does
-      not match the published checksum file.
+      not match the published checksum file or whose Sigstore signature was not
+      issued to this repository's release workflow.
     </p>
 
     <div class="stack-2">
@@ -635,6 +636,7 @@ cd cornela
           <li>x86_64. The installer also recognises <code>aarch64</code>, but releases are built on an x86_64 runner, so no aarch64 archive is published yet. On aarch64, build from source with <code>scripts/install.sh</code>: that needs <code>cargo</code> and <code>clang</code> to compile the eBPF object, and asks for <code>sudo</code> only for the final copy into <code>$PREFIX/bin</code>.</li>
           <li><code>curl</code> or <code>wget</code>.</li>
           <li><code>sha256sum</code> or <code>shasum</code>. The installer stops rather than install an unverified archive.</li>
+          <li><code>cosign</code>, or the GitHub CLI <code>gh</code>, to verify the release signature. Without either, the installer stops unless <code>CORNELA_SKIP_SIGNATURE=1</code> is set.</li>
         </ul>
       </div>
       <div class="panel">

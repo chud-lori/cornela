@@ -5,14 +5,25 @@ on:
     branches:
       - main
   pull_request:
+  schedule:
+    # New RustSec advisories land without a code change.
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: read
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
 
       - name: Install eBPF build dependencies
         run: |
@@ -25,5 +36,25 @@ jobs:
       - name: Check
         run: cargo check
 
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
       - name: Test
         run: cargo test
+
+  dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: cargo-audit,cargo-deny
+
+      - name: Audit advisories
+        run: cargo audit --deny warnings
+
+      - name: Check licenses, sources and bans
+        run: cargo deny check

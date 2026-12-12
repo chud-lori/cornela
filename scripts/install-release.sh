@@ -83,6 +83,38 @@ if [ "$expected" != "$actual" ]; then
   exit 1
 fi
 
+workflow="$repo/.github/workflows/release.yml"
+if [ "${CORNELA_SKIP_SIGNATURE:-0}" = "1" ]; then
+  echo "cornela installer: CORNELA_SKIP_SIGNATURE=1 set; relying on the checksum alone" >&2
+elif command -v cosign >/dev/null 2>&1; then
+  bundle="$archive.sigstore.json"
+  echo "downloading $archive_url.sigstore.json"
+  if ! $fetch "$archive_url.sigstore.json" > "$bundle"; then
+    echo "cornela installer: failed to fetch the signature bundle; refusing to install unsigned archive" >&2
+    exit 1
+  fi
+  if [ "$version" = "latest" ]; then
+    identity_flag="--certificate-identity-regexp"
+    identity="^https://github\\.com/$(printf '%s' "$workflow" | sed 's/\./\\./g')@refs/tags/v"
+  else
+    identity_flag="--certificate-identity"
+    identity="https://github.com/$workflow@refs/tags/$version"
+  fi
+  if ! cosign verify-blob --bundle "$bundle" "$identity_flag" "$identity" \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com "$archive"; then
+    echo "cornela installer: signature verification failed; refusing to install" >&2
+    exit 1
+  fi
+elif command -v gh >/dev/null 2>&1; then
+  if ! gh attestation verify "$archive" --repo "$repo" --signer-workflow "$workflow"; then
+    echo "cornela installer: attestation verification failed; refusing to install" >&2
+    exit 1
+  fi
+else
+  echo "cornela installer: cosign or gh is required to verify the release signature; install one, or set CORNELA_SKIP_SIGNATURE=1 to rely on the checksum alone" >&2
+  exit 1
+fi
+
 tar -xzf "$archive" -C "$tmp_dir"
 release_dir=$(find "$tmp_dir" -maxdepth 1 -type d -name 'cornela-*-linux' | head -n 1)
 if [ -z "$release_dir" ]; then
