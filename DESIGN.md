@@ -152,10 +152,8 @@ Questions for the owner. These were not guessed.
    `scripts/package-release.sh:16` names the archive from the runner's `uname -m`, so only
    x86_64 archives are published. The page now says x86_64 only. Is an aarch64 release
    job planned, and should the page say so?
-4. **Release asset version.** The latest tag is `v0.1.7-alpha`, but the assets published
-   on the latest release are named `cornela-0.1.6-alpha-x86_64-linux.tar.gz`. The page
-   avoids naming a binary version and links to the releases page instead. Is the mismatch
-   expected?
+4. **Release asset version.** Resolved: archive names come from the `Cargo.toml` version,
+   and `.github/workflows/release.yml` now refuses a tag that does not match it.
 5. **Logo.** `docs/cornela-icon.png` and `docs/favicon.png` are used as-is. No new asset
    was created. Is there a preferred mark for a light background?
 6. **Blog link.** `https://lori.my.id/posts/copy-fail-cornela/` was added in commit
