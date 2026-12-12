@@ -318,6 +318,15 @@ These patterns are treated as defensive escape-risk signals. A finding does not 
 
 Cornela also monitors high-signal kernel boundary activity such as namespace changes, mount attempts, BPF syscall use, capability changes, module load/unload attempts, and keyring syscalls.
 
+Container escape classes covered by behaviour, not only by version:
+
+- runc CVE-2025-31133, CVE-2025-52565, CVE-2025-52881: write opens of host kernel control files and runtime-masked procfs paths, plus rebound procfs and misplaced devpts mounts in a container's mount table.
+- Leaky Vessels (CVE-2024-21626): a container process holding a working directory or directory descriptor outside its own mount namespace.
+- io_uring: `io_uring_setup` from a container, and the host `kernel.io_uring_disabled` setting.
+- Dirty Pipe (CVE-2022-0847): a sub-page `splice` followed by a UID transition to root, and the kernel version range.
+
+Every finding carries a MITRE ATT&CK technique ID (`mitre_attack`) and, where one applies, a CIS Docker Benchmark v1.6.0 control (`cis`) in JSON output. See [Detection Reference](docs/detections.md) for each signal, its mapping, and its limits.
+
 The correlation window is 30 seconds and is enforced in userspace (`src/event.rs`). The eBPF side has no time bound: after a process opens an AF_ALG socket, its `splice` calls are forwarded until the process exits.
 
 ### Harmless Copy Fail Demo
@@ -360,7 +369,7 @@ Runtime monitoring requires:
 - root or sufficient BPF capabilities
 - `CONFIG_BPF_SYSCALL`, `CONFIG_BPF_EVENTS`, `CONFIG_FTRACE_SYSCALLS`, and tracefs mounted at `/sys/kernel/tracing` or `/sys/kernel/debug/tracing`
 - ten required syscall tracepoints: socket enter and exit, `splice`, process exec, and the setuid and setgid families. The monitor stops if any of them fails to attach
-- fifteen optional syscall tracepoints: namespace, mount, BPF, capability, module, keyring, and process exit. Each is skipped on its own when the kernel does not offer it
+- twenty optional syscall tracepoints: namespace, mount, BPF, capability, module, keyring, `open` and `openat` enter and exit, `io_uring_setup`, and process exit. Each is skipped on its own when the kernel does not offer it
 - the host's initial PID namespace. Events carry host PIDs, and Cornela uses them to read `/proc` and to recognise its own events. Inside a nested PID namespace, enrichment fails and Cornela's own `bpf` calls are reported
 
 Kernel BTF (`/sys/kernel/btf/vmlinux`) is not required. The eBPF program is built with a hand-written `bpf/vmlinux.h` and uses no CO-RE relocations, so it reads syscall arguments at offsets fixed at build time. No kernel version has a recorded load test yet. The full matrix, with the source of each requirement and what is lost on kernels without a feature, is in [Kernel Support](docs/kernel-support.md).

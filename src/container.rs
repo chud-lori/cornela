@@ -1,11 +1,15 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::event::RuntimeEvent;
-use crate::risk::{RiskAssessment, RiskLevel};
+use crate::mapping::{
+    Mapping, ABUSE_ELEVATION_CONTROL, ESCAPE_TO_HOST, KERNEL_MODULES, PTRACE_INJECTION,
+};
+use crate::risk::{RiskAssessment, RiskFinding, RiskLevel};
 
 #[allow(dead_code)]
 const ENRICHMENT_TTL: Duration = Duration::from_secs(30);
@@ -25,8 +29,10 @@ pub struct ContainerInfo {
     pub security: SecurityProfile,
     pub mounts: MountRisk,
     pub runtime_config: RuntimeConfig,
+    pub host_mount_leaks: Vec<String>,
     pub risk: RiskLevel,
     pub reasons: Vec<String>,
+    pub findings: Vec<RiskFinding>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -61,6 +67,8 @@ pub struct CapabilityInfo {
     pub has_cap_sys_module: bool,
     pub has_cap_sys_ptrace: bool,
     pub has_cap_net_admin: bool,
+    pub has_cap_bpf: bool,
+    pub has_cap_dac_read_search: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -75,6 +83,11 @@ pub struct MountRisk {
     pub docker_socket_mounted: bool,
     pub proc_mounted_rw: bool,
     pub sys_mounted_rw: bool,
+    pub proc_sys_writable: bool,
+    pub sysrq_trigger_writable: bool,
+    pub proc_entry_rebound: bool,
+    pub pty_outside_dev: bool,
+    pub cgroup_v1_writable: bool,
     pub suspicious_mounts: Vec<String>,
 }
 
@@ -312,91 +325,25 @@ fn build_container_info(
     let mounts = first_pid.map(read_mount_risk).unwrap_or_default();
     let runtime_config = inspect_runtime_config(runtime.as_deref(), &id);
 
+    let host_mount_leaks: Vec<String> = pids
+        .iter()
+        .flat_map(|pid| {
+            host_mount_leaks(*pid)
+                .into_iter()
+                .map(move |leak| format!("pid {pid}: {leak}"))
+        })
+        .collect();
+
     let mut assessment = RiskAssessment::new();
-
-    if namespace_risk.host_pid_namespace {
+    assess_namespaces(&mut assessment, &namespace_risk);
+    assess_privileges(&mut assessment, &capabilities, &security);
+    assess_mounts(&mut assessment, &mounts);
+    assess_runtime_config(&mut assessment, &runtime_config);
+    if let Some(leak) = host_mount_leaks.first() {
         assessment.add(
             RiskLevel::High,
-            "process appears to share the host PID namespace",
-        );
-    }
-    if namespace_risk.host_mount_namespace {
-        assessment.add(
-            RiskLevel::Medium,
-            "process appears to share the host mount namespace",
-        );
-    }
-    if namespace_risk.host_network_namespace {
-        assessment.add(
-            RiskLevel::Medium,
-            "process appears to share the host network namespace",
-        );
-    }
-
-    if matches!(security.seccomp_mode, Some(0)) {
-        assessment.add(RiskLevel::High, "a container process has seccomp disabled");
-    } else if security.seccomp_mode.is_none() {
-        assessment.add(
-            RiskLevel::Medium,
-            "seccomp mode could not be read for any container process",
-        );
-    }
-
-    if matches!(security.no_new_privs, Some(false)) {
-        assessment.add(
-            RiskLevel::Medium,
-            "no_new_privs is not set on a container process",
-        );
-    }
-
-    if capabilities.has_cap_sys_admin {
-        assessment.add(RiskLevel::High, "process has CAP_SYS_ADMIN effective");
-    }
-    if capabilities.has_cap_sys_module {
-        assessment.add(RiskLevel::High, "process has CAP_SYS_MODULE effective");
-    }
-    if capabilities.has_cap_sys_ptrace {
-        assessment.add(RiskLevel::Medium, "process has CAP_SYS_PTRACE effective");
-    }
-    if capabilities.has_cap_net_admin {
-        assessment.add(RiskLevel::Medium, "process has CAP_NET_ADMIN effective");
-    }
-
-    if mounts.host_root_mounted {
-        assessment.add(RiskLevel::High, "host root filesystem appears mounted");
-    }
-    if mounts.docker_socket_mounted {
-        assessment.add(RiskLevel::High, "Docker socket appears mounted");
-    }
-    if mounts.proc_mounted_rw {
-        assessment.add(RiskLevel::Medium, "/proc appears mounted read-write");
-    }
-    if mounts.sys_mounted_rw {
-        assessment.add(RiskLevel::Medium, "/sys appears mounted read-write");
-    }
-    if matches!(runtime_config.privileged, Some(true)) {
-        assessment.add(RiskLevel::High, "container runtime reports privileged mode");
-    }
-    if matches!(runtime_config.host_pid, Some(true)) {
-        assessment.add(
-            RiskLevel::High,
-            "container runtime reports host PID namespace",
-        );
-    }
-    if matches!(runtime_config.host_network, Some(true)) {
-        assessment.add(
-            RiskLevel::Medium,
-            "container runtime reports host network namespace",
-        );
-    }
-    if runtime_config
-        .seccomp_profile
-        .as_deref()
-        .is_some_and(|profile| profile == "unconfined")
-    {
-        assessment.add(
-            RiskLevel::High,
-            "container runtime reports seccomp unconfined",
+            format!("a container process holds a directory outside its mount namespace, the CVE-2024-21626 (Leaky Vessels) shape: {leak}"),
+            Mapping::new(ESCAPE_TO_HOST, None),
         );
     }
 
@@ -412,8 +359,174 @@ fn build_container_info(
         security,
         mounts,
         runtime_config,
+        host_mount_leaks,
         risk: assessment.level,
         reasons: assessment.reasons(),
+        findings: assessment.findings,
+    }
+}
+
+fn assess_namespaces(assessment: &mut RiskAssessment, namespace_risk: &NamespaceRisk) {
+    if namespace_risk.host_pid_namespace {
+        assessment.add(
+            RiskLevel::High,
+            "process appears to share the host PID namespace",
+            Mapping::new(ESCAPE_TO_HOST, Some("5.16")),
+        );
+    }
+    if namespace_risk.host_mount_namespace {
+        assessment.add(
+            RiskLevel::Medium,
+            "process appears to share the host mount namespace",
+            Mapping::new(ESCAPE_TO_HOST, Some("5.6")),
+        );
+    }
+    if namespace_risk.host_network_namespace {
+        assessment.add(
+            RiskLevel::Medium,
+            "process appears to share the host network namespace",
+            Mapping::new(ESCAPE_TO_HOST, Some("5.10")),
+        );
+    }
+}
+
+fn assess_privileges(
+    assessment: &mut RiskAssessment,
+    capabilities: &CapabilityInfo,
+    security: &SecurityProfile,
+) {
+    let seccomp = Mapping::new(ESCAPE_TO_HOST, Some("5.22"));
+    if matches!(security.seccomp_mode, Some(0)) {
+        assessment.add(
+            RiskLevel::High,
+            "a container process has seccomp disabled",
+            seccomp,
+        );
+    } else if security.seccomp_mode.is_none() {
+        assessment.add(
+            RiskLevel::Medium,
+            "seccomp mode could not be read for any container process",
+            seccomp,
+        );
+    }
+
+    if matches!(security.no_new_privs, Some(false)) {
+        assessment.add(
+            RiskLevel::Medium,
+            "no_new_privs is not set on a container process",
+            Mapping::new(ABUSE_ELEVATION_CONTROL, Some("5.26")),
+        );
+    }
+
+    let capability_findings = [
+        (
+            capabilities.has_cap_sys_admin,
+            RiskLevel::High,
+            "CAP_SYS_ADMIN",
+            ESCAPE_TO_HOST,
+        ),
+        (
+            capabilities.has_cap_sys_module,
+            RiskLevel::High,
+            "CAP_SYS_MODULE",
+            KERNEL_MODULES,
+        ),
+        (
+            capabilities.has_cap_sys_ptrace,
+            RiskLevel::Medium,
+            "CAP_SYS_PTRACE",
+            PTRACE_INJECTION,
+        ),
+        (
+            capabilities.has_cap_net_admin,
+            RiskLevel::Medium,
+            "CAP_NET_ADMIN",
+            ESCAPE_TO_HOST,
+        ),
+        (
+            capabilities.has_cap_bpf,
+            RiskLevel::High,
+            "CAP_BPF",
+            ESCAPE_TO_HOST,
+        ),
+        (
+            capabilities.has_cap_dac_read_search,
+            RiskLevel::High,
+            "CAP_DAC_READ_SEARCH",
+            ESCAPE_TO_HOST,
+        ),
+    ];
+    for (present, level, name, technique) in capability_findings {
+        if present {
+            assessment.add(
+                level,
+                format!("process has {name} effective"),
+                Mapping::new(technique, Some("5.4")),
+            );
+        }
+    }
+}
+
+fn assess_mounts(assessment: &mut RiskAssessment, mounts: &MountRisk) {
+    let sensitive_mount = Mapping::new(ESCAPE_TO_HOST, Some("5.6"));
+    let runc_procfs = Mapping::new(ESCAPE_TO_HOST, None);
+    let findings = [
+        (mounts.host_root_mounted, RiskLevel::High, "host root filesystem appears mounted", sensitive_mount),
+        (mounts.docker_socket_mounted, RiskLevel::High, "Docker socket appears mounted", Mapping::new(ESCAPE_TO_HOST, Some("5.32"))),
+        (mounts.proc_mounted_rw, RiskLevel::Medium, "/proc appears mounted read-write", sensitive_mount),
+        (mounts.sys_mounted_rw, RiskLevel::Medium, "/sys appears mounted read-write", sensitive_mount),
+        (mounts.proc_sys_writable, RiskLevel::Medium, "/proc/sys is not masked read-only, so host kernel sysctls such as core_pattern are reachable", sensitive_mount),
+        (mounts.sysrq_trigger_writable, RiskLevel::High, "/proc/sysrq-trigger is not masked read-only", sensitive_mount),
+        (mounts.cgroup_v1_writable, RiskLevel::Medium, "a cgroup v1 hierarchy is mounted read-write, exposing release_agent", sensitive_mount),
+        (mounts.proc_entry_rebound, RiskLevel::High, "a procfs entry is bind-mounted over a different path, the CVE-2025-31133 / CVE-2025-52881 runc shape", runc_procfs),
+        (mounts.pty_outside_dev, RiskLevel::High, "a devpts terminal is mounted outside /dev, the CVE-2025-52565 runc /dev/console shape", runc_procfs),
+    ];
+    for (present, level, message, mapping) in findings {
+        if present {
+            assessment.add(level, message, mapping);
+        }
+    }
+}
+
+fn assess_runtime_config(assessment: &mut RiskAssessment, runtime_config: &RuntimeConfig) {
+    if matches!(runtime_config.privileged, Some(true)) {
+        assessment.add(
+            RiskLevel::High,
+            "container runtime reports privileged mode",
+            Mapping::new(ESCAPE_TO_HOST, Some("5.5")),
+        );
+    }
+    if matches!(runtime_config.host_pid, Some(true)) {
+        assessment.add(
+            RiskLevel::High,
+            "container runtime reports host PID namespace",
+            Mapping::new(ESCAPE_TO_HOST, Some("5.16")),
+        );
+    }
+    if matches!(runtime_config.host_network, Some(true)) {
+        assessment.add(
+            RiskLevel::Medium,
+            "container runtime reports host network namespace",
+            Mapping::new(ESCAPE_TO_HOST, Some("5.10")),
+        );
+    }
+    if matches!(runtime_config.host_ipc, Some(true)) {
+        assessment.add(
+            RiskLevel::Medium,
+            "container runtime reports host IPC namespace",
+            Mapping::new(ESCAPE_TO_HOST, Some("5.17")),
+        );
+    }
+    if runtime_config
+        .seccomp_profile
+        .as_deref()
+        .is_some_and(|profile| profile == "unconfined")
+    {
+        assessment.add(
+            RiskLevel::High,
+            "container runtime reports seccomp unconfined",
+            Mapping::new(ESCAPE_TO_HOST, Some("5.22")),
+        );
     }
 }
 
@@ -584,6 +697,8 @@ fn reduce_privileges(statuses: &[String]) -> (CapabilityInfo, SecurityProfile) {
         has_cap_sys_module: has_cap(mask, 16),
         has_cap_sys_ptrace: has_cap(mask, 19),
         has_cap_net_admin: has_cap(mask, 12),
+        has_cap_bpf: has_cap(mask, 39),
+        has_cap_dac_read_search: has_cap(mask, 2),
     };
 
     (capabilities, security)
@@ -609,6 +724,8 @@ fn read_mount_risk(pid: u32) -> MountRisk {
 
 fn parse_mount_risk(mountinfo: &str) -> MountRisk {
     let mut risk = MountRisk::default();
+    let mut proc_sys_cover = None;
+    let mut sysrq_cover = None;
 
     for line in mountinfo.lines() {
         let Some((left, right)) = line.split_once(" - ") else {
@@ -619,9 +736,12 @@ fn parse_mount_risk(mountinfo: &str) -> MountRisk {
             continue;
         }
 
+        let root = decode_mountinfo_path(fields[3]);
         let mount_point = decode_mountinfo_path(fields[4]);
         let options = fields[5];
-        let source = right.split_whitespace().nth(1).unwrap_or("");
+        let mut filesystem = right.split_whitespace();
+        let fstype = filesystem.next().unwrap_or("");
+        let source = filesystem.next().unwrap_or("");
         let writable = options.split(',').any(|option| option == "rw");
 
         if mount_point == "/host" || mount_point == "/rootfs" || source == "/" {
@@ -640,11 +760,95 @@ fn parse_mount_risk(mountinfo: &str) -> MountRisk {
         if mount_point == "/sys" && writable {
             risk.sys_mounted_rw = true;
         }
+        if mount_point == "/proc/sys" {
+            proc_sys_cover = Some(writable);
+        }
+        if mount_point == "/proc/sysrq-trigger" {
+            sysrq_cover = Some(writable);
+        }
+        if fstype == "cgroup" && writable {
+            risk.cgroup_v1_writable = true;
+        }
+        // Runtimes only mask procfs entries onto their own path; anything else was redirected.
+        if fstype == "proc" && root != "/" && mount_point != format!("/proc{root}") {
+            risk.proc_entry_rebound = true;
+            risk.suspicious_mounts
+                .push(format!("proc:{root} -> {mount_point}"));
+        }
+        if fstype == "devpts" && mount_point != "/dev" && !mount_point.starts_with("/dev/") {
+            risk.pty_outside_dev = true;
+            risk.suspicious_mounts
+                .push(format!("devpts:{root} -> {mount_point}"));
+        }
     }
 
+    risk.proc_sys_writable = proc_sys_cover.unwrap_or(risk.proc_mounted_rw);
+    risk.sysrq_trigger_writable = sysrq_cover.unwrap_or(risk.proc_mounted_rw);
     risk.suspicious_mounts.sort();
     risk.suspicious_mounts.dedup();
     risk
+}
+
+// Working directory and directory fds whose mount is not in the process's own mount table.
+pub fn host_mount_leaks(pid: u32) -> Vec<String> {
+    let Ok(mountinfo) = fs::read_to_string(format!("/proc/{pid}/mountinfo")) else {
+        return Vec::new();
+    };
+    let visible = mount_ids(&mountinfo);
+    if visible.is_empty() {
+        return Vec::new();
+    }
+
+    let mut handles = directory_fd_mount_ids(pid);
+    if let Some(mount_id) = cwd_mount_id(pid) {
+        handles.insert(0, ("cwd".to_string(), mount_id));
+    }
+    foreign_mounts(&visible, &handles)
+}
+
+fn mount_ids(mountinfo: &str) -> HashSet<u64> {
+    mountinfo
+        .lines()
+        .filter_map(|line| line.split_whitespace().next()?.parse().ok())
+        .collect()
+}
+
+fn fdinfo_mount_id(fdinfo: &str) -> Option<u64> {
+    read_status_string(fdinfo, "mnt_id:")?.parse().ok()
+}
+
+// The cwd link has no fdinfo of its own, so open it and read the mount from Cornela's fd.
+fn cwd_mount_id(pid: u32) -> Option<u64> {
+    let cwd = fs::File::open(format!("/proc/{pid}/cwd")).ok()?;
+    let fdinfo = fs::read_to_string(format!("/proc/self/fdinfo/{}", cwd.as_raw_fd())).ok()?;
+    fdinfo_mount_id(&fdinfo)
+}
+
+fn directory_fd_mount_ids(pid: u32) -> Vec<(String, u64)> {
+    let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            if !fs::metadata(entry.path()).ok()?.is_dir() {
+                return None;
+            }
+            let fd = entry.file_name().to_string_lossy().to_string();
+            let fdinfo = fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).ok()?;
+            Some((format!("fd {fd}"), fdinfo_mount_id(&fdinfo)?))
+        })
+        .collect()
+}
+
+fn foreign_mounts(visible: &HashSet<u64>, handles: &[(String, u64)]) -> Vec<String> {
+    handles
+        .iter()
+        .filter(|(_, mount_id)| !visible.contains(mount_id))
+        .map(|(handle, mount_id)| {
+            format!("{handle} is on mount {mount_id}, outside the process mount namespace")
+        })
+        .collect()
 }
 
 fn decode_mountinfo_path(path: &str) -> String {
@@ -963,6 +1167,156 @@ mod tests {
         let risk = parse_mount_risk(mountinfo);
 
         assert!(risk.docker_socket_mounted);
+    }
+
+    const DOCKER_PROC_MOUNTS: &str = "100 99 0:50 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n\
+        101 100 0:50 /bus /proc/bus ro,nosuid,nodev,noexec,relatime - proc proc rw\n\
+        102 100 0:50 /sys /proc/sys ro,nosuid,nodev,noexec,relatime - proc proc rw\n\
+        103 100 0:50 /sysrq-trigger /proc/sysrq-trigger ro,nosuid,nodev,noexec,relatime - proc proc rw\n\
+        104 100 0:52 /null /proc/kcore rw,nosuid - tmpfs tmpfs rw,size=65536k,mode=755\n\
+        105 99 0:53 / /dev/pts rw,nosuid,noexec,relatime - devpts devpts rw,gid=5,mode=620,ptmxmode=666\n\
+        106 99 0:54 / /sys/fs/cgroup ro,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw\n";
+
+    #[test]
+    fn default_runtime_proc_masks_are_not_flagged() {
+        let risk = parse_mount_risk(DOCKER_PROC_MOUNTS);
+
+        assert!(risk.proc_mounted_rw);
+        assert!(!risk.proc_sys_writable);
+        assert!(!risk.sysrq_trigger_writable);
+        assert!(!risk.proc_entry_rebound);
+        assert!(!risk.pty_outside_dev);
+        assert!(!risk.cgroup_v1_writable);
+    }
+
+    #[test]
+    fn unmasked_proc_exposes_sysctls_and_sysrq() {
+        let mountinfo = "100 99 0:50 / /proc rw,nosuid - proc proc rw\n";
+
+        let risk = parse_mount_risk(mountinfo);
+
+        assert!(risk.proc_sys_writable);
+        assert!(risk.sysrq_trigger_writable);
+    }
+
+    #[test]
+    fn flags_procfs_entry_rebound_over_masked_path() {
+        let mountinfo = format!(
+            "{DOCKER_PROC_MOUNTS}107 100 0:50 /sys/kernel/core_pattern /proc/kcore rw,nosuid - proc proc rw\n"
+        );
+
+        let risk = parse_mount_risk(&mountinfo);
+
+        assert!(risk.proc_entry_rebound);
+        assert!(risk
+            .suspicious_mounts
+            .contains(&"proc:/sys/kernel/core_pattern -> /proc/kcore".to_string()));
+    }
+
+    #[test]
+    fn flags_devpts_mounted_outside_dev() {
+        let mountinfo = format!(
+            "{DOCKER_PROC_MOUNTS}108 102 0:53 /0 /proc/sys/kernel/core_pattern rw,nosuid - devpts devpts rw\n"
+        );
+
+        let risk = parse_mount_risk(&mountinfo);
+
+        assert!(risk.pty_outside_dev);
+    }
+
+    #[test]
+    fn flags_writable_cgroup_v1_hierarchy() {
+        let writable = "1 0 0:30 / /sys/fs/cgroup/memory rw,nosuid - cgroup cgroup rw,memory\n";
+        let read_only = "1 0 0:30 / /sys/fs/cgroup/memory ro,nosuid - cgroup cgroup rw,memory\n";
+
+        assert!(parse_mount_risk(writable).cgroup_v1_writable);
+        assert!(!parse_mount_risk(read_only).cgroup_v1_writable);
+    }
+
+    #[test]
+    fn runc_procfs_shapes_are_mapped_high_findings() {
+        let mut assessment = RiskAssessment::new();
+        let mounts = MountRisk {
+            proc_entry_rebound: true,
+            pty_outside_dev: true,
+            ..MountRisk::default()
+        };
+
+        assess_mounts(&mut assessment, &mounts);
+
+        assert_eq!(assessment.level, RiskLevel::High);
+        assert_eq!(assessment.findings.len(), 2);
+        assert!(assessment.findings[0].message.contains("CVE-2025-31133"));
+        assert!(assessment.findings[1].message.contains("CVE-2025-52565"));
+        assert!(assessment
+            .findings
+            .iter()
+            .all(|finding| finding.mapping.map(|m| m.mitre) == Some(ESCAPE_TO_HOST)));
+    }
+
+    #[test]
+    fn flags_cap_bpf_and_dac_read_search() {
+        let status = "CapEff:\t0000008000000004\n";
+
+        let (capabilities, _) = reduce_privileges(&[status.to_string()]);
+        let mut assessment = RiskAssessment::new();
+        assess_privileges(
+            &mut assessment,
+            &capabilities,
+            &SecurityProfile {
+                seccomp_mode: Some(2),
+                no_new_privs: Some(true),
+            },
+        );
+
+        assert!(capabilities.has_cap_bpf);
+        assert!(capabilities.has_cap_dac_read_search);
+        assert_eq!(assessment.level, RiskLevel::High);
+        assert!(assessment
+            .findings
+            .iter()
+            .all(|finding| finding.mapping.and_then(|m| m.cis) == Some("5.4")));
+    }
+
+    #[test]
+    fn host_ipc_is_a_mapped_finding() {
+        let mut assessment = RiskAssessment::new();
+        let config = RuntimeConfig {
+            host_ipc: Some(true),
+            ..RuntimeConfig::default()
+        };
+
+        assess_runtime_config(&mut assessment, &config);
+
+        assert_eq!(assessment.findings.len(), 1);
+        assert_eq!(
+            assessment.findings[0].mapping.and_then(|m| m.cis),
+            Some("5.17")
+        );
+    }
+
+    #[test]
+    fn reports_handles_on_mounts_outside_the_namespace() {
+        let visible = mount_ids(DOCKER_PROC_MOUNTS);
+        let handles = vec![
+            ("cwd".to_string(), 7),
+            ("fd 3".to_string(), 101),
+            ("fd 4".to_string(), 35),
+        ];
+
+        let leaks = foreign_mounts(&visible, &handles);
+
+        assert_eq!(
+            leaks,
+            vec![
+                "cwd is on mount 7, outside the process mount namespace".to_string(),
+                "fd 4 is on mount 35, outside the process mount namespace".to_string(),
+            ]
+        );
+        assert_eq!(
+            fdinfo_mount_id("pos:\t0\nflags:\t02100000\nmnt_id:\t35\nino:\t1\n"),
+            Some(35)
+        );
     }
 
     #[test]

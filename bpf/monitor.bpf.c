@@ -21,6 +21,12 @@
 
 #define CORNELA_NAMESPACE_FLAGS (CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET)
 
+#define O_ACCMODE 3
+#define SENSITIVE_PATH_MAX 32
+#define PROC_WRITE_FAILED 0x100
+// Dirty Pipe splices end inside one page cache page, so they are always shorter than a page.
+#define SHORT_SPLICE_MAX 4096
+
 enum cornela_event_type {
     CORNELA_EVENT_AF_ALG_SOCKET = 1,
     CORNELA_EVENT_SPLICE = 2,
@@ -33,6 +39,9 @@ enum cornela_event_type {
     CORNELA_EVENT_CAPABILITY_CHANGE = 9,
     CORNELA_EVENT_MODULE_LOAD = 10,
     CORNELA_EVENT_KEYRING_ACCESS = 11,
+    CORNELA_EVENT_SENSITIVE_PROC_WRITE = 12,
+    CORNELA_EVENT_IO_URING_SETUP = 13,
+    CORNELA_EVENT_SHORT_SPLICE = 14,
 };
 
 struct cornela_event {
@@ -86,6 +95,14 @@ struct {
     __type(key, __u64);
     __type(value, __u8);
 } afalg_socket_inflight SEC(".maps");
+
+// Per-tid scratch: pid_tgid -> sensitive path code while a write open is in flight.
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 4096);
+    __type(key, __u64);
+    __type(value, __u32);
+} proc_write_inflight SEC(".maps");
 
 static __always_inline void submit_event(__u32 event_type, __u32 syscall_arg0)
 {
@@ -157,10 +174,140 @@ SEC("tracepoint/syscalls/sys_enter_splice")
 int trace_splice(struct trace_event_raw_sys_enter *ctx)
 {
     __u32 tgid = bpf_get_current_pid_tgid() >> 32;
-    if (!bpf_map_lookup_elem(&af_alg_tgids, &tgid)) {
+    if (bpf_map_lookup_elem(&af_alg_tgids, &tgid)) {
+        submit_event(CORNELA_EVENT_SPLICE, 0);
         return 0;
     }
-    submit_event(CORNELA_EVENT_SPLICE, 0);
+
+    __u64 len = ctx->args[4];
+    if (len > 0 && len < SHORT_SPLICE_MAX) {
+        submit_event(CORNELA_EVENT_SHORT_SPLICE, (__u32)len);
+    }
+    return 0;
+}
+
+static __always_inline int path_matches(const char *path, const char *target, int len)
+{
+#pragma unroll
+    for (int i = 0; i < SENSITIVE_PATH_MAX; i++) {
+        if (i >= len) {
+            return 1;
+        }
+        if (path[i] != target[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// sizeof keeps the terminating NUL, so only exact paths match.
+#define PATH_IS(path, literal) path_matches(path, literal, sizeof(literal))
+
+// Codes index SENSITIVE_PROC_PATHS in src/monitor.rs; keep both lists in the same order.
+static __always_inline __u32 sensitive_path_code(const char *path)
+{
+    if (!path_matches(path, "/proc/", 6)) {
+        return 0;
+    }
+    if (PATH_IS(path, "/proc/sys/kernel/core_pattern")) {
+        return 1;
+    }
+    if (PATH_IS(path, "/proc/sys/kernel/modprobe")) {
+        return 2;
+    }
+    if (PATH_IS(path, "/proc/sysrq-trigger")) {
+        return 3;
+    }
+    if (PATH_IS(path, "/proc/kcore")) {
+        return 4;
+    }
+    if (PATH_IS(path, "/proc/keys")) {
+        return 5;
+    }
+    if (PATH_IS(path, "/proc/timer_list")) {
+        return 6;
+    }
+    if (PATH_IS(path, "/proc/sched_debug")) {
+        return 7;
+    }
+    if (PATH_IS(path, "/proc/latency_stats")) {
+        return 8;
+    }
+    if (PATH_IS(path, "/proc/timer_stats")) {
+        return 9;
+    }
+    return 0;
+}
+
+static __always_inline void track_sensitive_open(const char *filename, unsigned long flags)
+{
+    char path[SENSITIVE_PATH_MAX] = {};
+    __u64 pid_tgid;
+    __u32 code;
+
+    if (!(flags & O_ACCMODE)) {
+        return;
+    }
+    if (bpf_probe_read_user_str(path, sizeof(path), filename) <= 0) {
+        return;
+    }
+    code = sensitive_path_code(path);
+    if (!code) {
+        return;
+    }
+    pid_tgid = bpf_get_current_pid_tgid();
+    bpf_map_update_elem(&proc_write_inflight, &pid_tgid, &code, BPF_ANY);
+}
+
+static __always_inline void finish_sensitive_open(long ret)
+{
+    __u64 pid_tgid = bpf_get_current_pid_tgid();
+    __u32 *code = bpf_map_lookup_elem(&proc_write_inflight, &pid_tgid);
+    __u32 arg;
+
+    if (!code) {
+        return;
+    }
+    arg = *code;
+    bpf_map_delete_elem(&proc_write_inflight, &pid_tgid);
+    if (ret < 0) {
+        arg |= PROC_WRITE_FAILED;
+    }
+    submit_event(CORNELA_EVENT_SENSITIVE_PROC_WRITE, arg);
+}
+
+SEC("tracepoint/syscalls/sys_enter_openat")
+int trace_openat(struct trace_event_raw_sys_enter *ctx)
+{
+    track_sensitive_open((const char *)ctx->args[1], ctx->args[2]);
+    return 0;
+}
+
+SEC("tracepoint/syscalls/sys_exit_openat")
+int trace_openat_exit(struct trace_event_raw_sys_exit *ctx)
+{
+    finish_sensitive_open(ctx->ret);
+    return 0;
+}
+
+SEC("tracepoint/syscalls/sys_enter_open")
+int trace_open(struct trace_event_raw_sys_enter *ctx)
+{
+    track_sensitive_open((const char *)ctx->args[0], ctx->args[1]);
+    return 0;
+}
+
+SEC("tracepoint/syscalls/sys_exit_open")
+int trace_open_exit(struct trace_event_raw_sys_exit *ctx)
+{
+    finish_sensitive_open(ctx->ret);
+    return 0;
+}
+
+SEC("tracepoint/syscalls/sys_enter_io_uring_setup")
+int trace_io_uring_setup(struct trace_event_raw_sys_enter *ctx)
+{
+    submit_event(CORNELA_EVENT_IO_URING_SETUP, ctx->args[0]);
     return 0;
 }
 

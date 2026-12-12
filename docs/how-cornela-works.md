@@ -85,6 +85,8 @@ Some capabilities are especially risky for containers:
 - `CAP_SYS_MODULE`: load or unload kernel modules.
 - `CAP_SYS_PTRACE`: inspect or manipulate other processes.
 - `CAP_NET_ADMIN`: control networking.
+- `CAP_BPF`: load eBPF programs into the kernel.
+- `CAP_DAC_READ_SEARCH`: bypass file read permission checks and open files by handle, which can reach host files.
 
 Cornela reads the effective capability mask from `/proc/<pid>/status` and reports dangerous capability bits.
 
@@ -127,6 +129,9 @@ Cornela currently monitors these syscall families:
 - capability changes: `capset`
 - module activity: `init_module`, `finit_module`, `delete_module`
 - keyring activity: `keyctl`, `add_key`, `request_key`
+- writes to host kernel control files and runtime-masked procfs paths: `openat`, `open`
+- io_uring setup: `io_uring_setup`
+- sub-page `splice` calls, for the Dirty Pipe shape
 
 Some probes are optional because kernel support differs by distro and version. If an optional tracepoint is unavailable, Cornela reports that it was skipped instead of failing the entire monitor.
 
@@ -163,6 +168,15 @@ Some events are high-signal by themselves:
 - capability change attempt
 
 These do not prove exploitation, but they are worth immediate review when seen from a container or untrusted process.
+
+Newer detections follow the same pattern:
+
+- a container opening `/proc/sys/kernel/core_pattern`, `/proc/sys/kernel/modprobe`, `/proc/sysrq-trigger`, or a runtime-masked procfs path for writing (the 2025 runc issues)
+- `io_uring_setup` from a container, which also shows seccomp allowed it
+- a sub-page `splice` followed by a UID transition to root (the Dirty Pipe shape)
+- a container process that starts with a working directory or directory descriptor outside its mount namespace (the Leaky Vessels shape)
+
+Each finding carries a MITRE ATT&CK technique ID and, where one applies, a CIS Docker Benchmark v1.6.0 control. See [Detection Reference](detections.md) for every detection, its signal, its mapping, and what it cannot see.
 
 Host agents such as systemd and network or observability tooling call `bpf` and load modules routinely, so those two are critical only when the process sits in a container cgroup. A process outside any container whose host origin cannot be confirmed is high. A process confirmed to share Cornela's mount namespace on the host is low and informational.
 

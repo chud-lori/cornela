@@ -4,6 +4,7 @@ mod container;
 mod cve;
 mod event;
 mod json;
+mod mapping;
 mod monitor;
 mod report;
 mod risk;
