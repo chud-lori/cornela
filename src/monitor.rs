@@ -61,13 +61,6 @@ pub fn preflight(duration_seconds: Option<u64>, max_events: Option<u64>) -> Moni
         ));
     }
 
-    if linux_supported && !Path::new("/sys/kernel/btf/vmlinux").exists() {
-        reasons.push(
-            "kernel BTF file /sys/kernel/btf/vmlinux was not detected; CO-RE portability may be limited"
-                .to_string(),
-        );
-    }
-
     reasons.push("preflight only; eBPF loader has not attached probes in this mode".to_string());
 
     MonitorStatus {
@@ -136,7 +129,74 @@ pub fn run(options: MonitorOptions) -> Result<MonitorRun, String> {
         });
     }
 
-    run_loader(&options)
+    run_loader(&options).map_err(|err| {
+        let hints = host_kernel_support_hints();
+        if hints.is_empty() {
+            err
+        } else {
+            format!("{err}; {}", hints.join("; "))
+        }
+    })
+}
+
+const RINGBUF_MIN_KERNEL: (u16, u16) = (5, 8);
+// Before 5.11 the kernel charged BPF map memory against RLIMIT_MEMLOCK instead of the memory cgroup.
+const MEMCG_MAP_ACCOUNTING_KERNEL: (u16, u16) = (5, 11);
+// Matches max_entries of the events map in bpf/monitor.bpf.c.
+const EVENTS_RINGBUF_BYTES: u64 = 1 << 24;
+const TRACEFS_PATHS: [&str; 2] = ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"];
+
+fn host_kernel_support_hints() -> Vec<String> {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok();
+    let memlock_limit = std::fs::read_to_string("/proc/self/limits")
+        .ok()
+        .and_then(|limits| parse_memlock_limit(&limits));
+    // Same lookup aya uses: the first tracefs mount that exists and is not empty.
+    let tracefs_readable = TRACEFS_PATHS.iter().any(|path| {
+        Path::new(path)
+            .read_dir()
+            .is_ok_and(|mut entries| entries.next().is_some())
+    });
+    kernel_support_hints(release.as_deref(), memlock_limit, tracefs_readable)
+}
+
+fn kernel_support_hints(
+    release: Option<&str>,
+    memlock_limit: Option<u64>,
+    tracefs_readable: bool,
+) -> Vec<String> {
+    let mut hints = Vec::new();
+    let release = release.map(str::trim).unwrap_or_default();
+    if let Some(version) = crate::cve::parse_kernel_version(release) {
+        let version = (version.major, version.minor);
+        if version < RINGBUF_MIN_KERNEL {
+            hints.push(format!(
+                "kernel {release} is older than 5.8, where BPF ring buffers were added; the monitor needs them unless the distribution backported them"
+            ));
+        } else if version < MEMCG_MAP_ACCOUNTING_KERNEL {
+            if let Some(limit) = memlock_limit.filter(|limit| *limit < EVENTS_RINGBUF_BYTES) {
+                hints.push(format!(
+                    "kernel {release} charges BPF maps against RLIMIT_MEMLOCK (before 5.11) and the {limit} byte limit is below the 16 MiB event ring buffer; raise it with ulimit -l unlimited"
+                ));
+            }
+        }
+    }
+    if !tracefs_readable {
+        hints.push(format!(
+            "tracefs was not found or is not readable at {}; tracepoints cannot be attached",
+            TRACEFS_PATHS.join(" or ")
+        ));
+    }
+    hints
+}
+
+// Soft limit from the "Max locked memory" row of /proc/self/limits; None when unlimited or absent.
+fn parse_memlock_limit(limits: &str) -> Option<u64> {
+    limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max locked memory"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|soft| soft.parse().ok())
 }
 
 #[cfg(target_os = "linux")]
@@ -983,5 +1043,48 @@ mod tests {
             7,
             untrusted
         ));
+    }
+
+    #[test]
+    fn kernel_hints_flag_missing_ring_buffer_support() {
+        let hints = kernel_support_hints(Some("5.4.0-150-generic\n"), None, true);
+
+        assert_eq!(hints.len(), 1);
+        assert!(hints[0].starts_with("kernel 5.4.0-150-generic is older than 5.8"));
+        assert!(kernel_support_hints(Some("5.8.0"), None, true).is_empty());
+        assert!(kernel_support_hints(Some("6.8.0-45-generic"), Some(65_536), true).is_empty());
+    }
+
+    #[test]
+    fn kernel_hints_flag_low_memlock_only_before_memcg_accounting() {
+        let low = Some(8 * 1024 * 1024);
+
+        let hints = kernel_support_hints(Some("5.10.0-28-amd64"), low, true);
+        assert_eq!(hints.len(), 1);
+        assert!(hints[0].contains("8388608 byte limit"));
+        assert!(kernel_support_hints(Some("5.10.0"), None, true).is_empty());
+        assert!(kernel_support_hints(Some("5.10.0"), Some(EVENTS_RINGBUF_BYTES), true).is_empty());
+        assert!(kernel_support_hints(Some("5.11.0"), low, true).is_empty());
+    }
+
+    #[test]
+    fn kernel_hints_flag_unreadable_tracefs() {
+        let hints = kernel_support_hints(None, None, false);
+
+        assert_eq!(hints.len(), 1);
+        assert!(hints[0].starts_with("tracefs was not found or is not readable"));
+    }
+
+    #[test]
+    fn parses_memlock_soft_limit() {
+        let limits =
+            "Limit                     Soft Limit           Hard Limit           Units     \n\
+Max locked memory         8388608              8388608              bytes     \n";
+        let unlimited =
+            "Max locked memory         unlimited            unlimited            bytes     \n";
+
+        assert_eq!(parse_memlock_limit(limits), Some(8_388_608));
+        assert_eq!(parse_memlock_limit(unlimited), None);
+        assert_eq!(parse_memlock_limit(""), None);
     }
 }

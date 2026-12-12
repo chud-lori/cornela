@@ -81,4 +81,4 @@ gh attestation verify "$archive" --repo chud-lori/cornela \
 
 ## Safe Use
 
-Run Cornela only on systems you own or are authorized to assess. Cornela does not prove exploitability and does not replace patching, seccomp, AppArmor, SELinux, microVMs, or dedicated hosts.
+Run Cornela only on systems you own or are authorized to assess. Kernel requirements for the live monitor are listed in [Kernel Support](docs/kernel-support.md). Cornela does not prove exploitability and does not replace patching, seccomp, AppArmor, SELinux, microVMs, or dedicated hosts.

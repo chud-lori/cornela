@@ -643,7 +643,9 @@ cd cornela
         <h4>To run the live monitor</h4>
         <ul class="plain">
           <li>root, or capabilities sufficient to load BPF programs.</li>
-          <li>Kernel support for BPF ring buffers.</li>
+          <li>Linux 5.8 or newer, for BPF ring buffers. On 5.8 to 5.10 the kernel charges BPF maps to <code>RLIMIT_MEMLOCK</code>, so raise it first, for example with <code>ulimit -l unlimited</code>.</li>
+          <li><code>CONFIG_BPF_SYSCALL</code>, <code>CONFIG_BPF_EVENTS</code>, <code>CONFIG_FTRACE_SYSCALLS</code>, and tracefs at <code>/sys/kernel/tracing</code> or <code>/sys/kernel/debug/tracing</code>.</li>
+          <li>Kernel BTF is not required. The eBPF program uses no CO-RE relocations and reads syscall arguments at offsets fixed at build time.</li>
           <li>Ten required tracepoints: socket enter and exit, <code>splice</code>, process exec, and the setuid and setgid families. The monitor stops if any of them fails to attach.</li>
           <li>Fifteen optional tracepoints: namespace, mount, BPF, capability, module, keyring, and process exit. Each is skipped on its own when the kernel does not offer it.</li>
         </ul>
@@ -651,6 +653,11 @@ cd cornela
           On macOS, Docker Desktop runs containers inside a Linux VM. Run
           Cornela inside that VM or on the real Linux host, not on the macOS
           side, where the audit reports <code>Linux audit support: no</code>.
+        </p>
+        <p class="note" style="margin-bottom:0">
+          No kernel version has a recorded load test yet. The
+          <a href="https://github.com/chud-lori/cornela/blob/main/docs/kernel-support.md">kernel support matrix</a> cites the source of each
+          requirement and lists what is lost on kernels without a feature.
         </p>
       </div>
     </div>
@@ -1030,9 +1037,10 @@ events emitted: 0</pre>
       </div>
       <p class="note">
         The monitor exits 0 here. It reports what it could and could not do
-        rather than failing. On a Linux host missing
-        <code>/sys/kernel/btf/vmlinux</code>, the reasons list gains a line
-        about CO-RE portability being limited.
+        rather than failing. On Linux, if the eBPF object fails to load or a
+        required probe fails to attach, the monitor exits 1 and the error ends
+        with any hints that apply to the host: a kernel older than 5.8, a locked memory
+        limit below 16 MiB on 5.8 to 5.10, or no readable tracefs.
       </p>
     </div>
   </div>
@@ -1044,8 +1052,8 @@ events emitted: 0</pre>
     <h2 id="detection">Detection reference</h2>
     <p class="lede">
       Probes emit events. Events are enriched with process and container
-      context. A per process, per container state machine holds them for 30
-      seconds and emits a finding when a sequence completes.
+      context. A per process, per container state machine in userspace holds
+      them for 30 seconds and emits a finding when a sequence completes.
     </p>
 
     <h3>Event types</h3>
@@ -1154,7 +1162,9 @@ events emitted: 0</pre>
     <p class="note">
       State is keyed by process ID and container ID together, and each sequence
       is reported once per key, so a busy process does not repeat the same
-      finding. The window is 30 seconds.
+      finding. The window is 30 seconds and is enforced in userspace. The
+      eBPF side has no time bound: after a process opens an AF_ALG socket, its
+      <code>splice</code> calls are forwarded until the process exits.
     </p>
 
     <details>
@@ -1283,6 +1293,7 @@ events emitted: 0</pre>
           <li><a href="https://github.com/chud-lori/cornela/blob/main/docs/how-cornela-works.md">How Cornela works</a></li>
           <li><a href="https://github.com/chud-lori/cornela/blob/main/docs/copy-fail-demo.md">Copy Fail demo guide</a></li>
           <li><a href="https://github.com/chud-lori/cornela/blob/main/docs/pentest-validation.md">Pentest validation guide</a></li>
+          <li><a href="https://github.com/chud-lori/cornela/blob/main/docs/kernel-support.md">Kernel support</a></li>
           <li><a href="https://lori.my.id/posts/copy-fail-cornela/">Copy Fail and Cornela (blog)</a></li>
         </ul>
       </div>

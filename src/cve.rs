@@ -265,7 +265,7 @@ fn is_fixed_by_upstream_version(version: KernelVersion) -> bool {
     false
 }
 
-fn parse_kernel_version(version: &str) -> Option<KernelVersion> {
+pub(crate) fn parse_kernel_version(version: &str) -> Option<KernelVersion> {
     let release_candidate = version.contains("-rc");
     let numeric = version
         .split(|char: char| !(char.is_ascii_digit() || char == '.'))
